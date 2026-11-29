@@ -244,16 +244,7 @@ pub fn calculate(project: &Project) -> Result<Plan> {
         changelog,
     };
     if plan.version.is_some() {
-        plan.files = artifacts::specs(project, &plan)
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
-        plan.files.extend([
-            "CHANGELOG.md".into(),
-            "release.json".into(),
-            "SHA256SUMS".into(),
-        ]);
-        plan.files.sort();
+        plan.files = artifacts::release_files(&artifacts::specs(project, &plan));
     }
     Ok(plan)
 }

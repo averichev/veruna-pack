@@ -507,6 +507,39 @@ mod tests {
     }
 
     #[test]
+    fn default_tauri_release_has_an_installer_and_a_signed_update_for_each_platform() -> Result<()>
+    {
+        let f = Fixture::new("0.2.4", false);
+        fs::remove_file(f.root.join("release.toml"))?;
+        create_tauri_app(&f.root);
+        f.commit("feat: Добавлено приложение Tauri");
+        let project = f.discover()?;
+        let plan = crate::plan::calculate(&project)?;
+        let specs = crate::artifacts::specs(&project, &plan);
+        for (os, arch, installer, updater) in [
+            ("linux", "x86_64", ".deb", ".AppImage"),
+            ("windows", "x86_64", "-setup.exe", "-setup.exe"),
+            ("macos", "universal", ".dmg", ".app.tar.gz"),
+        ] {
+            for (role, suffix) in [("installer", installer), ("updater", updater)] {
+                let matches: Vec<_> = specs
+                    .iter()
+                    .filter(|s| s.os == os && s.roles.iter().any(|r| r == role))
+                    .collect();
+                assert_eq!(matches.len(), 1, "{os} {role}");
+                let name = format!("sample-desktop-0.3.0-{os}-{arch}{suffix}");
+                assert_eq!(matches[0].name, name);
+                if role == "updater" {
+                    let signature = format!("{name}.sig");
+                    assert_eq!(matches[0].signature.as_ref(), Some(&signature));
+                    assert!(plan.files.contains(&signature));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tauri_is_discovered_in_a_monorepo_without_a_release_overlay() {
         let f = Fixture::new("0.2.4", false);
         f.use_defaults();

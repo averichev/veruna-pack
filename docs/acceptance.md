@@ -297,3 +297,17 @@ SHA-256 файла SHA256SUMS:
 toolchain при Homebrew Rust в PATH и проверки выпуска по относительному пути.
 Синтаксис Python-скрипта подготовки копий и shell-команд Dockerfile проверен.
 Полная повторная сборка Tauri в рамках этого изменения не выполнялась.
+
+## Пакеты Tauri для трёх платформ в VerunaPack 0.2.0
+
+29 ноября 2026 года команда `veruna-pack build` собрала тестовое приложение с Tauri CLI 2.11.2 и отдельным тестовым ключом для всех целей по умолчанию.
+
+| Платформа | Установщик | Обновление |
+| --- | --- | --- |
+| Linux x86_64 | DEB с `.deb.sig` | AppImage с `.AppImage.sig` |
+| Windows x86_64 | NSIS EXE | Тот же EXE с `.exe.sig` |
+| macOS Universal | DMG | `.app.tar.gz` с `.app.tar.gz.sig` |
+
+Команда `verify` проверила готовый комплект. Список файлов совпал с `plan --json`, контрольные суммы совпали с `SHA256SUMS`. AppImage запустился в Linux amd64 под эмуляцией в режиме `--appimage-extract-and-run`.
+
+Отдельный Linux-выпуск, собранный CLI 0.1.0 с DEB и его подписью, прошёл `verify` и повторный `build` в CLI 0.2.0.

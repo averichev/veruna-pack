@@ -131,10 +131,8 @@ fn preflight(project: &Project, work: &Path) -> Result<()> {
             }
         }
         Profile::Tauri => {
-            if includes("windows") {
-                check(project, "7zz", &["i"])?;
-            }
             if includes("linux") || includes("windows") {
+                check(project, "7zz", &["i"])?;
                 check(project, "docker", &["info", "--format", "{{.OSType}}"])?;
                 check(project, "docker", &["buildx", "version"])?;
             }
@@ -231,7 +229,7 @@ fn tauri(
     for target in &project.config.targets {
         let bundles = match target.os.as_str() {
             "macos" => vec!["app", "dmg"],
-            "linux" => vec!["deb"],
+            "linux" => vec!["deb", "appimage"],
             "windows" => vec!["nsis"],
             _ => unreachable!(),
         };
@@ -412,36 +410,40 @@ pub fn collect_tauri(
     output: &Path,
 ) -> Result<()> {
     let stem = artifacts::stem(project, version, target);
-    let (folder, extension, destination) = match target.os.as_str() {
-        "macos" => ("dmg", ".dmg", format!("{stem}.dmg")),
-        "linux" => ("deb", ".deb", format!("{stem}.deb")),
-        "windows" => ("nsis", ".exe", format!("{stem}-setup.exe")),
+    let copy = |folder: &str, suffix: &str, release_suffix: &str, signed: bool| -> Result<()> {
+        let package = single(&bundle.join(folder), suffix)?;
+        // The macOS updater is named after the .app and carries its version in Info.plist.
+        if suffix != ".app.tar.gz" {
+            ensure!(
+                package
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(version),
+                "Имя пакета {} не содержит версию {version}",
+                package.display()
+            );
+        }
+        let destination = output.join(format!("{stem}{release_suffix}"));
+        fs::copy(&package, &destination)?;
+        if signed {
+            let signature = package.with_added_extension("sig");
+            artifacts::regular(&signature)
+                .with_context(|| format!("Tauri не создала подпись для {}", package.display()))?;
+            fs::copy(signature, destination.with_added_extension("sig"))?;
+        }
+        Ok(())
+    };
+    match target.os.as_str() {
+        "linux" => {
+            copy("deb", ".deb", ".deb", true)?;
+            copy("appimage", ".AppImage", ".AppImage", true)
+        }
+        "macos" => {
+            copy("dmg", ".dmg", ".dmg", false)?;
+            copy("macos", ".app.tar.gz", ".app.tar.gz", true)
+        }
+        "windows" => copy("nsis", ".exe", "-setup.exe", true),
         _ => unreachable!(),
-    };
-    let installer = single(&bundle.join(folder), extension)?;
-    ensure!(
-        installer
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .contains(version),
-        "Имя пакета не содержит рассчитанную версию"
-    );
-    fs::copy(&installer, output.join(&destination))?;
-    let (updater, name) = if target.os == "macos" {
-        (
-            single(&bundle.join("macos"), ".app.tar.gz")?,
-            format!("{stem}.app.tar.gz"),
-        )
-    } else {
-        (installer, destination)
-    };
-    let signature = PathBuf::from(format!("{}.sig", updater.display()));
-    artifacts::regular(&signature)
-        .context("Tauri не создала фактический пакет обновления с .sig")?;
-    if target.os == "macos" {
-        fs::copy(updater, output.join(&name))?;
     }
-    fs::copy(signature, output.join(format!("{name}.sig")))?;
-    Ok(())
 }

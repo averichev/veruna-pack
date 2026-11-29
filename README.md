@@ -54,8 +54,8 @@ rustup target add --toolchain stable aarch64-apple-darwin \
 ```
 
 Linux собирается статически через Zig/musl, Windows — через MinGW,
-macOS — через Apple SDK. Для Tauri нужны `brew install sevenzip` (7zz для проверки
-архитектуры приложения внутри NSIS), Docker Desktop с Buildx и работающим
+macOS — через Apple SDK. Для Tauri нужны `brew install sevenzip` (7zz читает
+метаданные AppImage и проверяет приложение внутри NSIS), Docker Desktop с Buildx и работающим
 Linux VM, а также `aarch64-apple-darwin` и `x86_64-apple-darwin` в выбранном
 toolchain. Docker собирает Linux amd64 на Ubuntu 22.04; Windows x64 собирается
 в нативном Linux-контейнере через cargo-xwin 0.23.1 и NSIS. cargo-xwin собирается
@@ -236,8 +236,18 @@ macOS называется `macos` в имени файла и `darwin` в пр�
 Tauri читает base64 minisign secret key; публичный ключ берётся только из
 доверенной конфигурации приложения. Перед сборкой проверяется пара ключей.
 Подписи `.sig` берутся у Tauri и криптографически проверяются по окончательным
-байтам. Для macOS updater — `.app.tar.gz`, для текущего «Моего Хоста» Linux
-updater — DEB, Windows — NSIS EXE. Файл с двумя ролями сохраняется один раз.
+байтам. При стандартном наборе платформ Tauri выпускает следующие файлы.
+
+| Платформа | Установщик | Пакет обновления и его подпись |
+| --- | --- | --- |
+| Linux x86_64 | `.deb` с отдельной `.deb.sig` | `.AppImage` и `.AppImage.sig` |
+| Windows x86_64 | NSIS `-setup.exe` | Тот же `-setup.exe` и `-setup.exe.sig` |
+| macOS Universal | `.dmg` | `.app.tar.gz` и `.app.tar.gz.sig` |
+
+В `release.json` у каждой платформы один пакет с ролью `updater`.
+Linux AppImage подходит для обновления приложения, запущенного из AppImage.
+Для установок через Debian в комплекте также есть подписанный DEB.
+Выпуски VerunaPack 0.1.0 проверяются по прежнему составу с DEB в обеих ролях.
 Universal объявляет оба update target: `darwin-aarch64`, `darwin-x86_64`.
 Это подписи обновлений; macOS publisher signing/notarization и Windows
 Authenticode настраиваются отдельно средствами Tauri.
@@ -294,7 +304,9 @@ CLI завершает тегирование. Конфликтующий или
 
 Для отдельной проверки: `veruna-pack verify releases/<версия>` на исходном коммите.
 Проверка DMG требует macOS. Она монтирует read-only образ и сравнивает приложение
-с архивом updater; Linux/Windows проверяются по структуре ELF/DEB/PE и версиям.
+с архивом updater. Для AppImage проверяются тип образа, архитектура ELF и версия
+в desktop-файле внутри SquashFS. Для DEB и NSIS проверяются формат пакета,
+версия и архитектура приложения.
 Standalone запускает `version_args` нативного бинарника. У чужих бинарников
 проверяется формат/архитектура и наличие версии; их runtime совместимость требует
 отдельного запуска клиента на соответствующей ОС.

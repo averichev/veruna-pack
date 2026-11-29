@@ -19,18 +19,23 @@ fn has_version(bytes: &[u8], version: &str) -> bool {
         .any(|w| w == version.as_bytes())
 }
 
+fn linux_executable_header(header: &goblin::elf::Header) -> Result<()> {
+    use goblin::elf::header::{EI_CLASS, ELFCLASS64, EM_X86_64, ET_DYN, ET_EXEC};
+    ensure!(
+        header.e_ident[EI_CLASS] == ELFCLASS64 && header.e_machine == EM_X86_64,
+        "Ожидается ELF64 x86_64"
+    );
+    ensure!(
+        [ET_EXEC, ET_DYN].contains(&header.e_type),
+        "ELF не является исполняемым файлом"
+    );
+    Ok(())
+}
+
 pub fn executable(bytes: &[u8], target: &Target, standalone: bool) -> Result<()> {
     match (target.os.as_str(), Object::parse(bytes)?) {
         ("linux", Object::Elf(elf)) => {
-            ensure!(
-                elf.is_64 && elf.header.e_machine == goblin::elf::header::EM_X86_64,
-                "Ожидается ELF64 x86_64"
-            );
-            ensure!(
-                [goblin::elf::header::ET_EXEC, goblin::elf::header::ET_DYN]
-                    .contains(&elf.header.e_type),
-                "ELF не является исполняемым файлом"
-            );
+            linux_executable_header(&elf.header)?;
             if standalone {
                 ensure!(
                     elf.interpreter.is_none() && elf.libraries.is_empty(),
@@ -176,6 +181,24 @@ pub fn verify(project: &Project, plan: &Plan, directory: &Path, spec: &Spec) -> 
             executable(&binary, &target(spec), false)?;
         }
         "macos" => verify_dmg(project, plan, directory, spec)?,
+        "linux" if spec.name.ends_with(".AppImage") => {
+            let mut bytes = [0; goblin::elf64::header::SIZEOF_EHDR];
+            fs::File::open(&file)?.read_exact(&mut bytes)?;
+            ensure!(&bytes[8..11] == b"AI\x02", "Ожидается AppImage типа 2");
+            linux_executable_header(&goblin::elf::Elf::parse_header(&bytes)?)?;
+            let desktop = process::capture(
+                process::command(project, "7zz", directory)
+                    .args(["x", "-tSquashFS", "-so"])
+                    .arg(&file)
+                    .arg("*.desktop"),
+                "чтение desktop-файла из AppImage",
+            )?;
+            let field = format!("X-AppImage-Version={version}");
+            ensure!(
+                desktop.lines().any(|line| line == field),
+                "Версия AppImage не соответствует {version}"
+            );
+        }
         "linux" => verify_deb(&fs::read(&file)?, &version, spec)?,
         "windows" => {
             let bytes = fs::read(file)?;

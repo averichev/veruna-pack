@@ -52,6 +52,15 @@ pub struct Manifest {
     pub artifacts: Vec<Artifact>,
 }
 
+fn read_manifest(path: &Path) -> Result<(Manifest, semver::Version)> {
+    regular(path)?;
+    let manifest: Manifest = serde_json::from_slice(&fs::read(path)?)
+        .with_context(|| format!("Не удалось прочитать метаданные {}", path.display()))?;
+    let version =
+        stable_version(&manifest.cli_version).context("Некорректная cli_version в release.json")?;
+    Ok((manifest, version))
+}
+
 pub fn stem(project: &Project, version: &str, target: &Target) -> String {
     format!(
         "{}-{version}-{}-{}",
@@ -60,6 +69,10 @@ pub fn stem(project: &Project, version: &str, target: &Target) -> String {
 }
 
 pub fn specs(project: &Project, plan: &Plan) -> Vec<Spec> {
+    release_specs(project, plan, false)
+}
+
+fn release_specs(project: &Project, plan: &Plan, legacy_deb_updater: bool) -> Vec<Spec> {
     let version = plan.version.as_ref().unwrap().to_string();
     let mut result = Vec::new();
     for target in &project.config.targets {
@@ -111,8 +124,12 @@ pub fn specs(project: &Project, plan: &Plan) -> Vec<Spec> {
                 add(format!("{name}.dmg"), &["installer"], false);
                 add(format!("{name}.app.tar.gz"), &["updater"], true);
             }
-            (Profile::Tauri, "linux") => {
+            (Profile::Tauri, "linux") if legacy_deb_updater => {
                 add(format!("{name}.deb"), &["installer", "updater"], true)
+            }
+            (Profile::Tauri, "linux") => {
+                add(format!("{name}.deb"), &["installer"], true);
+                add(format!("{name}.AppImage"), &["updater"], true);
             }
             (Profile::Tauri, "windows") => {
                 add(format!("{name}-setup.exe"), &["installer", "updater"], true)
@@ -121,6 +138,17 @@ pub fn specs(project: &Project, plan: &Plan) -> Vec<Spec> {
         }
     }
     result
+}
+
+pub fn release_files(specs: &[Spec]) -> Vec<String> {
+    let mut files: Vec<_> = specs.iter().map(|spec| spec.name.clone()).collect();
+    files.extend([
+        "CHANGELOG.md".into(),
+        "release.json".into(),
+        "SHA256SUMS".into(),
+    ]);
+    files.sort();
+    files
 }
 
 pub fn regular(path: &Path) -> Result<()> {
@@ -206,13 +234,11 @@ pub fn finish(
     };
     fs::write(directory.join("CHANGELOG.md"), &plan.changelog)?;
     write_json(&directory.join("release.json"), &manifest)?;
-    fs::write(directory.join("SHA256SUMS"), sums(directory, plan)?)?;
+    fs::write(directory.join("SHA256SUMS"), sums(directory, &plan.files)?)?;
     Ok(())
 }
 
-fn sums(directory: &Path, plan: &Plan) -> Result<String> {
-    let mut names = plan.files.clone();
-    names.sort();
+fn sums(directory: &Path, names: &[String]) -> Result<String> {
     let mut sums = String::new();
     for name in names.iter().filter(|n| *n != "SHA256SUMS") {
         sums.push_str(&format!("{}  {name}\n", digest(&directory.join(name))?.1));
@@ -244,6 +270,10 @@ pub fn verify_using(
     inspect: impl Fn(&Project, &Plan, &Path, &Spec) -> Result<()>,
 ) -> Result<()> {
     ensure!(
+        plan.version.is_some(),
+        "Для текущего коммита не рассчитан выпуск"
+    );
+    ensure!(
         fs::symlink_metadata(directory)?.file_type().is_dir(),
         "Ожидается каталог выпуска без symlink: {}",
         directory.display()
@@ -258,7 +288,13 @@ pub fn verify_using(
                 .map_err(|_| anyhow::anyhow!("Имя не UTF-8"))
         })
         .collect::<Result<_>>()?;
-    let expected_names: BTreeSet<_> = plan.files.iter().cloned().collect();
+    let saved = read_manifest(&directory.join("release.json"));
+    let legacy_deb_updater = saved
+        .as_ref()
+        .is_ok_and(|(_, v)| *v < semver::Version::new(0, 2, 0));
+    let expected = release_specs(project, plan, legacy_deb_updater);
+    let files = release_files(&expected);
+    let expected_names: BTreeSet<_> = files.iter().cloned().collect();
     if names != expected_names {
         let missing: Vec<_> = expected_names.difference(&names).cloned().collect();
         let extra: Vec<_> = names.difference(&expected_names).cloned().collect();
@@ -292,14 +328,7 @@ pub fn verify_using(
         plan.previous_tag.as_deref().unwrap_or("начало истории"),
         plan.source_commit
     );
-    let manifest_path = directory.join("release.json");
-    let manifest: Manifest =
-        serde_json::from_slice(&fs::read(&manifest_path)?).with_context(|| {
-            format!(
-                "Не удалось прочитать метаданные {}",
-                manifest_path.display()
-            )
-        })?;
+    let (manifest, _) = saved?;
     let differences = metadata_differences(
         serde_json::json!({
             "schema_version": 1,
@@ -318,8 +347,6 @@ pub fn verify_using(
         differences.is_empty(),
         "release.json не соответствует плану:\n{differences}"
     );
-    stable_version(&manifest.cli_version).context("Некорректная cli_version в release.json")?;
-    let expected = specs(project, plan);
     ensure!(
         manifest.artifacts.len() == expected.len(),
         "Неверное число артефактов в release.json: ожидается {}, в выпуске {}",
@@ -366,8 +393,107 @@ pub fn verify_using(
         }
     }
     ensure!(
-        fs::read_to_string(directory.join("SHA256SUMS"))? == sums(directory, plan)?,
+        fs::read_to_string(directory.join("SHA256SUMS"))? == sums(directory, &files)?,
         "SHA256SUMS повреждён или не покрывает все файлы"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        build::collect_tauri,
+        test_support::{Fixture, verify_transaction},
+    };
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    #[test]
+    fn tauri_linux_verifies_signed_appimages_and_legacy_deb_releases() -> Result<()> {
+        let fixture = Fixture::seeded(false);
+        let mut project = fixture.project();
+        project.config.profile = Profile::Tauri;
+        project.config.targets.retain(|t| t.os == "linux");
+        let keys = minisign::KeyPair::generate_unencrypted_keypair()?;
+        project.identity = serde_json::json!({
+            "identifier": "com.example.sample",
+            "plugins": {"updater": {"pubkey": STANDARD.encode(keys.pk.to_box()?.to_string())}}
+        });
+        let plan = crate::plan::calculate(&project)?;
+        let bundle = fixture.temp.path().join("bundle");
+        let output = fixture.release();
+        fs::create_dir_all(&output)?;
+        for (folder, suffix) in [("deb", "deb"), ("appimage", "AppImage")] {
+            fs::create_dir_all(bundle.join(folder))?;
+            let package = bundle
+                .join(folder)
+                .join(format!("Sample_0.3.0_amd64.{suffix}"));
+            fs::write(&package, suffix)?;
+            let signature = minisign::sign(
+                Some(&keys.pk),
+                &keys.sk,
+                fs::File::open(&package)?,
+                None,
+                None,
+            )?;
+            fs::write(
+                package.with_added_extension("sig"),
+                STANDARD.encode(signature.into_string()),
+            )?;
+        }
+        collect_tauri(
+            &project,
+            "0.3.0",
+            &project.config.targets[0],
+            &bundle,
+            &output,
+        )?;
+        let material = signing::Material::Tauri {
+            encoded: Default::default(),
+            password: Default::default(),
+        };
+        finish(&project, &plan, &output, &material)?;
+        verify_transaction(&project, &plan, &output)?;
+        let manifest_path = output.join("release.json");
+        let mut legacy: Manifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+        let deb = &legacy.artifacts[0];
+        let image = &legacy.artifacts[2];
+        assert_eq!(deb.roles, ["installer"]);
+        assert_eq!(image.roles, ["updater"]);
+        assert_eq!(image.update_targets, ["linux-x86_64"]);
+        assert_eq!(image.name, "sample-0.3.0-linux-x86_64.AppImage");
+        let image_sig = output.join(image.signature.as_ref().unwrap());
+        assert_eq!(
+            image_sig,
+            output.join("sample-0.3.0-linux-x86_64.AppImage.sig")
+        );
+        fs::copy(output.join(deb.signature.as_ref().unwrap()), &image_sig)?;
+        finish(&project, &plan, &output, &material)?;
+        let error = verify_transaction(&project, &plan, &output).unwrap_err();
+        assert!(format!("{error:#}").contains("Неверная подпись Tauri"));
+
+        fs::remove_file(&image_sig)?;
+        let error = verify_transaction(&project, &plan, &output).unwrap_err();
+        assert!(error.to_string().contains("Отсутствуют файлы (1)"));
+        assert!(
+            error
+                .to_string()
+                .contains("sample-0.3.0-linux-x86_64.AppImage.sig")
+        );
+        fs::remove_file(output.join(&image.name))?;
+        assert!(
+            verify_transaction(&project, &plan, &output)
+                .unwrap_err()
+                .to_string()
+                .contains("Отсутствуют файлы (2)")
+        );
+
+        legacy.cli_version = "0.1.0".into();
+        legacy.artifacts.truncate(2);
+        legacy.artifacts[0].spec.roles.push("updater".into());
+        write_json(&manifest_path, &legacy)?;
+        let old_files = release_files(&release_specs(&project, &plan, true));
+        fs::write(output.join("SHA256SUMS"), sums(&output, &old_files)?)?;
+        verify_transaction(&project, &plan, &output)
+    }
 }

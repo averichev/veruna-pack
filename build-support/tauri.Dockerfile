@@ -21,8 +21,14 @@ ARG APP_DIR
 RUN --mount=type=cache,target=/root/.npm cd "$APP_DIR" && npm ci
 
 FROM toolchain AS linux-build
-RUN apt-get update && apt-get install -y --no-install-recommends libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev libxdo-dev patchelf xdg-utils \
+RUN apt-get update && apt-get install -y --no-install-recommends desktop-file-utils libayatana-appindicator3-dev libfuse2 librsvg2-dev libwebkit2gtk-4.1-dev libxdo-dev patchelf squashfs-tools xdg-utils \
     && rm -rf /var/lib/apt/lists/*
+# Tauri clears linuxdeploy's AppImage marker so the x86_64 emulator can run it.
+# Its output plugin needs the same ELF padding in Docker Desktop on Apple Silicon.
+ADD --chmod=0755 --checksum=sha256:992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3 \
+    https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-appimage-x86_64.AppImage \
+    /root/.cache/tauri/linuxdeploy-plugin-appimage.AppImage
+RUN dd if=/dev/zero of=/root/.cache/tauri/linuxdeploy-plugin-appimage.AppImage bs=1 count=3 seek=8 conv=notrunc status=none
 COPY --from=source /src /src
 WORKDIR /src
 ENV CARGO_TARGET_DIR=/src/target QEMU_GUEST_BASE=0x800000000000
@@ -38,8 +44,10 @@ RUN --mount=type=cache,id=veruna-pack-tauri-linux-target,target=/src/target,shar
     && export TAURI_SIGNING_PRIVATE_KEY="$(cat /run/secrets/tauri_signing_private_key)" \
     && export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$(cat /run/secrets/tauri_signing_password)" \
     && set -- && if [ -n "$RELEASE_CONFIG" ]; then set -- --config "$RELEASE_CONFIG"; fi \
-    && VITE_APP_VERSION="$APP_VERSION" npm exec -- tauri build --ci "$@" --config "$OVERRIDE_CONFIG" --bundles deb -- --locked \
-    && mkdir -p /artifacts && cp -R /src/target/release/bundle /artifacts/bundle
+    && APPIMAGE_EXTRACT_AND_RUN=1 LDAI_VERSION="$APP_VERSION" VITE_APP_VERSION="$APP_VERSION" npm exec -- tauri build --ci "$@" --config "$OVERRIDE_CONFIG" --config '{"bundle":{"useLocalToolsDir":false}}' -- --locked \
+    && cd /src/target/release/bundle && mkdir -p /artifacts/bundle/deb /artifacts/bundle/appimage \
+    && cp deb/*.deb deb/*.deb.sig /artifacts/bundle/deb/ \
+    && cp appimage/*.AppImage appimage/*.AppImage.sig /artifacts/bundle/appimage/
 
 FROM toolchain AS windows-build
 RUN apt-get update && apt-get install -y --no-install-recommends clang cmake lld llvm ninja-build nsis python3 \
