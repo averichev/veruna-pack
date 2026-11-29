@@ -13,6 +13,11 @@ use std::{
 };
 
 pub fn build(project: &mut Project, ask_platform: bool) -> Result<()> {
+    eprintln!(
+        "veruna-pack: приложение {} ({})",
+        project.config.slug,
+        project.config.app.display()
+    );
     let lock_path = git::common_dir(&project.root)?.join("veruna-pack.lock");
     let lock = OpenOptions::new()
         .read(true)
@@ -60,7 +65,7 @@ fn current_release_status(project: &Project, releases: &Path, tag: Option<&str>)
             let mut location = format!("Локальный каталог выпуска не найден: {path}");
             if project.platform.is_none() && project.config.targets.len() > 1 {
                 for target in project.targets() {
-                    let partial = releases.join(target.release_name(version));
+                    let partial = releases.join(project.release_name_for(version, Some(target)));
                     if partial.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                         location.push_str(&format!(
                             "\nКаталог для {}: {}",
@@ -168,7 +173,7 @@ fn execute(
         }
     }
     let tag = plan.tag.as_ref().unwrap();
-    git::annotate(&project.root, tag, &plan.source_commit, &plan.changelog)
+    git::annotate(project, tag, &plan.source_commit, &plan.changelog)
         .context("Готовый выпуск сохранён. Повторите build, чтобы завершить локальный тег")?;
     if project.config.push_tag {
         eprintln!(
@@ -438,6 +443,68 @@ mod tests {
         .unwrap();
         assert_eq!(sums, fs::read(f.release().join("SHA256SUMS")).unwrap());
         assert_eq!(tag, f.git(&["rev-parse", "v0.3.0"]));
+    }
+
+    #[test]
+    fn two_profiles_share_the_git_tag_and_keep_separate_signed_releases() -> Result<()> {
+        let f = Fixture::seeded(false);
+        let client_dir = f.root.join("apps/client");
+        fs::create_dir_all(&client_dir)?;
+        fs::copy(f.root.join("Cargo.toml"), client_dir.join("Cargo.toml"))?;
+        let mut config = f.project().config;
+        config.app = "apps/client".into();
+        config.slug = "client".into();
+        config.exclude.clear();
+        fs::write(client_dir.join("release.toml"), toml::to_string(&config)?)?;
+        f.commit("feat: add second release profile");
+        fs::create_dir(f.root.join("vpn-manager"))?;
+        fs::write(f.root.join("vpn-manager/README.md"), "client-only change\n")?;
+        f.git(&["add", "vpn-manager"]);
+        f.git(&["commit", "-m", "fix: client-only change"]);
+
+        let server = f.project();
+        let client = Project::discover(&client_dir, Selection::default())?;
+        let releases = f.root.join("releases");
+        execute(&server, fake_build, verify_transaction)?;
+        // Simulate a full server release saved by the previous CLI.
+        fs::rename(releases.join("sample-0.3.0"), f.release())?;
+        let sums = fs::read(f.release().join("SHA256SUMS"))?;
+        let tag = f.git(&["rev-parse", "v0.3.0"]);
+        assert_eq!(server.release_name("0.3.0"), "0.3.0");
+        assert_eq!(client.release_name("0.3.0"), "client-0.3.0");
+        execute(&client, fake_build, verify_transaction)?;
+        let full = releases.join("client-0.3.0");
+        assert!(
+            !fs::read_to_string(f.release().join("CHANGELOG.md"))?.contains("client-only change")
+        );
+        assert!(fs::read_to_string(full.join("CHANGELOG.md"))?.contains("client-only change"));
+        let mut windows = client.clone();
+        windows.select_platform("windows")?;
+        execute(&windows, fake_build, verify_transaction)?;
+        let partial = releases.join("client-0.3.0-windows-x86_64");
+        let mut detected =
+            Project::discover_profile(&f.root, Selection::default(), Some(&partial))?;
+        assert_eq!(detected.config.slug, "client");
+        detected.select_release_directory(&partial, "0.3.0")?;
+        assert_eq!(detected.platform, windows.platform);
+        for (project, directory) in [
+            (&server, f.release()),
+            (&client, full),
+            (&detected, partial),
+        ] {
+            verify_transaction(project, &plan::calculate(project)?, &directory)?;
+        }
+        fs::remove_file(f.temp.path().join("test-key.pem"))?;
+        for project in [&server, &client, &windows] {
+            execute(
+                project,
+                |_, _, _, _, _| panic!("repeat must only verify"),
+                verify_transaction,
+            )?;
+        }
+        assert_eq!(fs::read(f.release().join("SHA256SUMS"))?, sums);
+        assert_eq!(f.git(&["rev-parse", "v0.3.0"]), tag);
+        Ok(())
     }
 
     #[test]

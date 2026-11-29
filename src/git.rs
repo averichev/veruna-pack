@@ -199,7 +199,8 @@ fn validate_snapshot(root: &Path, directory: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn annotate(root: &Path, tag: &str, commit: &str, changelog: &str) -> Result<()> {
+pub fn annotate(project: &Project, tag: &str, commit: &str, changelog: &str) -> Result<()> {
+    let root = &project.root;
     check_tag(root, tag, commit)?;
     let reference = format!("refs/tags/{tag}");
     let existing = command(root)
@@ -211,6 +212,10 @@ pub fn annotate(root: &Path, tag: &str, commit: &str, changelog: &str) -> Result
         "0".repeat(commit.len())
     };
     if !old.bytes().all(|b| b == b'0') && read(root, &["cat-file", "-t", &old])? == "tag" {
+        // All profiles share the Git tag. Their release notes may differ due to exclude.
+        if project.multiple_profiles {
+            return Ok(());
+        }
         let object = String::from_utf8(bytes(root, &["cat-file", "tag", &old])?)?;
         if object.split_once("\n\n").map(|(_, message)| message) == Some(changelog) {
             return Ok(());

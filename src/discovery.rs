@@ -1,5 +1,6 @@
 use crate::{
     config::{Config, Profile},
+    git,
     selection::{Choice, Selection},
 };
 use anyhow::{Context, Result, ensure};
@@ -9,6 +10,57 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+
+/// Release profiles in this checkout, including new profiles visible to `plan`.
+pub fn release_profiles(root: &Path) -> Result<Vec<PathBuf>> {
+    let paths = git::bytes(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ":(top,glob)**/release.toml",
+            ":(top,exclude,literal)releases",
+        ],
+    )?;
+    let mut profiles = Vec::new();
+    for name in std::str::from_utf8(&paths)?.split_terminator('\0') {
+        let path = Path::new(name);
+        if path != Path::new("release.toml") && root.join(path).is_file() {
+            profiles.push(path.to_owned());
+        }
+    }
+    profiles.sort();
+    profiles.dedup();
+    if root.join("release.toml").is_file() {
+        profiles.insert(0, "release.toml".into());
+    }
+    Ok(profiles)
+}
+
+pub fn profile_label(root: &Path, profile: &Path) -> String {
+    let settings = root
+        .join(profile)
+        .canonicalize()
+        .ok()
+        .filter(|path| path.starts_with(root))
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| toml::from_str::<toml::Table>(&text).ok());
+    let application = settings
+        .as_ref()
+        .and_then(|table| table.get("app").or_else(|| table.get("slug")))
+        .and_then(toml::Value::as_str)
+        .or_else(|| profile.parent()?.to_str().filter(|name| !name.is_empty()))
+        .unwrap_or(".");
+    format!(
+        "{} ({})",
+        application.escape_debug(),
+        profile.display().to_string().escape_debug()
+    )
+}
 
 fn manifest(path: &Path) -> Result<toml::Value> {
     toml::from_str(
@@ -511,6 +563,55 @@ mod tests {
             r#"{"scripts":{"build":"vite build"}}"#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn local_profiles_select_the_app_from_its_sources_or_the_root_menu() -> Result<()> {
+        let f = Fixture::new("0.2.4", false);
+        let client = f.root.join("apps/client");
+        create_tauri_app(&client);
+        fs::write(client.join("release.toml"), "slug = 'client'\n")?;
+        fs::create_dir_all(f.root.join("releases/old/source"))?;
+        fs::write(f.root.join("releases/old/source/release.toml"), "invalid")?;
+        f.commit("feat: add client");
+
+        let message = f.discover().unwrap_err().to_string();
+        assert!(message.contains("--config") && message.contains("apps/client/release.toml"));
+        let chosen = Project::discover(
+            &f.root,
+            Selection::with_prompt(|_, options, default| {
+                assert_eq!(
+                    options,
+                    ["sample (release.toml)", "client (apps/client/release.toml)"]
+                );
+                assert_eq!(default, 0);
+                Ok(1)
+            }),
+        )?;
+        assert_eq!(chosen.config.app, Path::new("apps/client"));
+        assert_eq!(chosen.config.profile, Profile::Tauri);
+        let direct = Project::load(&client.join("release.toml"), Selection::default())?;
+        let nested = Project::discover(&client.join("src-tauri/src"), Selection::default())?;
+        assert_eq!(nested.fingerprint, direct.fingerprint);
+        assert_eq!(nested.fingerprint, chosen.fingerprint);
+        assert_eq!(f.project().config.profile, Profile::Standalone);
+
+        let snapshot = f.temp.path().join("snapshot");
+        git::snapshot(
+            &f.root,
+            &git::head(&f.root)?,
+            &snapshot,
+            &f.temp.path().join("source.tar"),
+        )?;
+        assert_eq!(chosen.reload_at(snapshot)?.fingerprint, chosen.fingerprint);
+        fs::write(client.join("release.toml"), "invalid = [")?;
+        assert!(
+            Project::discover(&client, Selection::default())
+                .unwrap_err()
+                .to_string()
+                .contains("apps/client/release.toml")
+        );
+        Ok(())
     }
 
     #[test]

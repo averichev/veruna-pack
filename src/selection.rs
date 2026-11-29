@@ -50,6 +50,16 @@ impl Selection {
         }
     }
 
+    pub fn profile(&self, labels: &[String]) -> Result<usize> {
+        let Some(select) = self.prompt else {
+            bail!(
+                "Найдено несколько профилей выпуска. Укажите --config <путь> или перейдите в каталог приложения.\n  {}",
+                labels.join("\n  ")
+            );
+        };
+        select("Какое приложение собрать?", labels, 0)
+    }
+
     pub fn platform<'a>(&self, targets: &'a [Target]) -> Result<Option<&'a Target>> {
         let Some(select) = self.prompt.filter(|_| targets.len() > 1) else {
             return Ok(None);

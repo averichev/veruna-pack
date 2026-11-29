@@ -20,7 +20,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    /// Optional overrides; defaults to release.toml in the Git root when present.
+    /// Путь к профилю выпуска. По умолчанию профиль выбирается по каталогу приложения.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     /// Выбрать платформу из настроек приложения. all включает все настроенные платформы.
@@ -47,9 +47,14 @@ fn run() -> Result<()> {
     let args = Cli::parse();
     let selection =
         selection::Selection::for_cli(matches!(args.command, Action::Plan { json: true }));
-    let mut project = match args.config {
-        Some(path) => config::Project::load(&path, selection)?,
-        None => config::Project::discover(&std::env::current_dir()?, selection)?,
+    let mut project = match (args.config, &args.command) {
+        (Some(path), _) => config::Project::load(&path, selection)?,
+        (None, Action::Verify { directory }) => config::Project::discover_profile(
+            &std::env::current_dir()?,
+            selection,
+            Some(directory),
+        )?,
+        (None, _) => config::Project::discover(&std::env::current_dir()?, selection)?,
     };
     if let Some(os) = &args.platform {
         project.select_platform(os)?;

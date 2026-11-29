@@ -1,4 +1,4 @@
-use crate::{discovery, git, selection::Selection};
+use crate::{artifacts, discovery, git, selection::Selection};
 use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -183,6 +183,7 @@ pub struct Project {
     pub root: PathBuf,
     pub config_path: Option<PathBuf>,
     discovery_dir: PathBuf,
+    pub multiple_profiles: bool,
     selection: Selection,
     pub platform: Option<Target>,
     pub config: Config,
@@ -362,25 +363,73 @@ fn missing_signing_identity(path: &Path, settings_path: &Path) -> anyhow::Error 
 
 impl Project {
     pub fn discover(directory: &Path, selection: Selection) -> Result<Self> {
+        Self::discover_profile(directory, selection, None)
+    }
+
+    pub fn discover_profile(
+        directory: &Path,
+        selection: Selection,
+        release: Option<&Path>,
+    ) -> Result<Self> {
         let root = PathBuf::from(git::read(directory, &["rev-parse", "--show-toplevel"])?);
         let discovery_dir = directory.canonicalize()?.strip_prefix(&root)?.to_owned();
-        Self::from_root(root, None, discovery_dir, selection)
+        let profiles = discovery::release_profiles(&root)?;
+        let multiple = profiles.len() > 1;
+        if multiple && let Some(release) = release {
+            // The manifest selects a candidate. Verification still checks every
+            // artifact against the registered application's pinned key.
+            let mut matching = profiles.iter().filter_map(|path| {
+                let project = Self::from_root(
+                    root.clone(),
+                    Some(path.clone()),
+                    PathBuf::new(),
+                    Selection::default(),
+                    multiple,
+                )
+                .ok()?;
+                artifacts::belongs_to(&project, release).then_some(project)
+            });
+            if let Some(project) = matching.next()
+                && matching.next().is_none()
+            {
+                return Ok(project);
+            }
+        }
+        if !discovery_dir.as_os_str().is_empty()
+            && let Some(path) = discovery_dir
+                .ancestors()
+                .find_map(|dir| profiles.iter().find(|path| path.parent() == Some(dir)))
+        {
+            return Self::from_root(root, Some(path.clone()), discovery_dir, selection, multiple);
+        }
+        let config_path = if multiple {
+            let labels = profiles
+                .iter()
+                .map(|p| discovery::profile_label(&root, p))
+                .collect::<Vec<_>>();
+            Some(profiles[selection.profile(&labels)?].clone())
+        } else {
+            profiles.into_iter().next()
+        };
+        Self::from_root(root, config_path, discovery_dir, selection, multiple)
     }
 
     pub fn load(path: &Path, selection: Selection) -> Result<Self> {
-        let path = path
+        let path = std::path::absolute(path)?;
+        let name = path.file_name().context("Укажите файл профиля выпуска")?;
+        let parent = path
+            .parent()
+            .unwrap()
             .canonicalize()
-            .with_context(|| format!("Не найден {}", path.display()))?;
-        let root = PathBuf::from(git::read(
-            path.parent().unwrap(),
-            &["rev-parse", "--show-toplevel"],
-        )?);
-        let config_path = path.strip_prefix(&root)?.to_owned();
+            .with_context(|| format!("Не найден каталог профиля {}", path.display()))?;
+        let root = PathBuf::from(git::read(&parent, &["rev-parse", "--show-toplevel"])?);
+        let config_path = parent.strip_prefix(&root)?.join(name);
         let discovery_dir = std::env::current_dir()?
             .strip_prefix(&root)
             .unwrap_or(Path::new(""))
             .to_owned();
-        Self::from_root(root, Some(config_path), discovery_dir, selection)
+        let multiple = discovery::release_profiles(&root)?.len() > 1;
+        Self::from_root(root, Some(config_path), discovery_dir, selection, multiple)
     }
 
     pub fn reload_at(&self, root: PathBuf) -> Result<Self> {
@@ -389,6 +438,7 @@ impl Project {
             self.config_path.clone(),
             self.discovery_dir.clone(),
             self.selection.replay(),
+            self.multiple_profiles,
         )?;
         if let Some(target) = &self.platform {
             project.select_platform(&target.os)?;
@@ -425,9 +475,28 @@ impl Project {
     }
 
     pub fn release_name(&self, version: &str) -> String {
-        match &self.platform {
+        self.release_name_for(version, self.platform.as_ref())
+    }
+
+    pub fn release_name_for(&self, version: &str, platform: Option<&Target>) -> String {
+        let flat = match platform {
             Some(target) => target.release_name(version),
             None => version.to_owned(),
+        };
+        if !self.multiple_profiles {
+            return flat;
+        }
+        let scoped = format!("{}-{flat}", self.config.slug);
+        let releases = self.root.join("releases");
+        if releases
+            .join(&scoped)
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            && artifacts::belongs_to(self, &releases.join(&flat))
+        {
+            flat
+        } else {
+            scoped
         }
     }
 
@@ -438,6 +507,9 @@ impl Project {
         if let Some(name) = directory.file_name().and_then(|s| s.to_str())
             && self.config.targets.len() > 1
         {
+            let name = name
+                .strip_prefix(&format!("{}-", self.config.slug))
+                .unwrap_or(name);
             self.platform = self
                 .config
                 .targets
@@ -453,9 +525,18 @@ impl Project {
         config_path: Option<PathBuf>,
         discovery_dir: PathBuf,
         mut selection: Selection,
+        multiple_profiles: bool,
     ) -> Result<Self> {
         let settings_path = config_path.as_deref().unwrap_or(Path::new("release.toml"));
         let path = root.join(settings_path);
+        let canonical_root = root.canonicalize()?;
+        if let Ok(resolved) = path.canonicalize() {
+            ensure!(
+                resolved.starts_with(&canonical_root),
+                "Профиль выпуска находится за пределами Git-репозитория: {}",
+                path.display()
+            );
+        }
         let bytes = match fs::read(&path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && config_path.is_none() => {
@@ -467,22 +548,24 @@ impl Project {
             }
         };
         let text = std::str::from_utf8(bytes.as_deref().unwrap_or_default())?;
+        let mut overrides: Value =
+            toml::from_str(text).with_context(|| format!("Неверный {}", path.display()))?;
+        if settings_path.ends_with("release.toml")
+            && let Some(parent) = settings_path.parent().filter(|p| !p.as_os_str().is_empty())
+            && overrides.get("app").is_none()
+        {
+            overrides["app"] = serde_json::to_value(parent)?;
+        }
         // Keep fingerprints of existing complete configurations compatible with saved releases.
         let explicit = bytes
             .as_ref()
-            .and_then(|_| toml::from_str::<Config>(text).ok());
+            .and_then(|_| serde_json::from_value::<Config>(overrides.clone()).ok());
         let inferred = explicit.is_none();
         let config = match explicit {
             Some(config) => config,
-            None => discovery::resolve(
-                &root,
-                &discovery_dir,
-                toml::from_str(text).with_context(|| format!("Неверный {}", path.display()))?,
-                &mut selection,
-            )?,
+            None => discovery::resolve(&root, &discovery_dir, overrides, &mut selection)?,
         };
         config.validate()?;
-        let canonical_root = root.canonicalize()?;
         for path in std::iter::once(&config.app)
             .chain(config.frontend.iter().map(|f| &f.path))
             .chain(config.signing.identity.iter())
@@ -567,6 +650,7 @@ impl Project {
             root,
             config_path,
             discovery_dir,
+            multiple_profiles,
             selection,
             platform: None,
             config,

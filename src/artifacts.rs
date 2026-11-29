@@ -61,6 +61,15 @@ fn read_manifest(path: &Path) -> Result<(Manifest, semver::Version)> {
     Ok((manifest, version))
 }
 
+pub fn belongs_to(project: &Project, directory: &Path) -> bool {
+    directory.symlink_metadata().is_ok_and(|info| info.is_dir())
+        && read_manifest(&directory.join("release.json")).is_ok_and(|(saved, _)| {
+            saved.application == project.config.slug
+                && saved.identifier == project.identifier()
+                && saved.profile == project.config.profile
+        })
+}
+
 pub fn stem(project: &Project, version: &str, target: &Target) -> String {
     format!(
         "{}-{version}-{}-{}",
