@@ -19,13 +19,21 @@ pub fn command(project: &Project, program: impl AsRef<std::ffi::OsStr>, cwd: &Pa
         "RUSTC_WORKSPACE_WRAPPER",
         "TAURI_SIGNING_PRIVATE_KEY",
         "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
-        "MOCKPORT_SIGNING_KEY",
-        "MOCKPORT_KEY_PASSPHRASE",
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_INDEX_FILE",
     ] {
         cmd.env_remove(name);
+    }
+    // Build scripts inherit neither the selected publisher key nor keys from other
+    // projects using the default signing environment convention.
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_str()
+            .is_some_and(|s| s.ends_with("_SIGNING_KEY") || s.ends_with("_KEY_PASSPHRASE"))
+        {
+            cmd.env_remove(name);
+        }
     }
     cmd.env_remove(&project.config.signing.private_key_env);
     if let Some(name) = &project.config.signing.password_env {

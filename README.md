@@ -181,7 +181,7 @@ artifacts = [
 
 После сборки основного бинарника для каждой выбранной цели VerunaPack запускает
 скрипт через Bash из корня Git-снимка. Он передаёт `VERUNA_RELEASE_VERSION`,
-Rust triple в `VERUNA_RUST_TARGET`, абсолютный путь к основному бинарнику
+цель `<os>-<arch>` в `VERUNA_TARGET`, Rust triple в `VERUNA_RUST_TARGET`, путь к основному бинарнику
 в `VERUNA_PRIMARY_BINARY` и пустой каталог `VERUNA_OUTPUT_DIR`. В `PATH` доступен
 выбранный Rust toolchain, `CARGO_TARGET_DIR` указывает на его сборочный кэш.
 Скрипт записывает файлы вида `<name>-<версия>-<os>-<arch>` в выходной каталог.

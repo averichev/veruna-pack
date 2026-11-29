@@ -205,6 +205,7 @@ fn standalone(
             script
                 .arg(project.root.join(&bundle.script))
                 .env("VERUNA_RELEASE_VERSION", version)
+                .env("VERUNA_TARGET", format!("{}-{}", target.os, target.arch))
                 .env("VERUNA_RUST_TARGET", triple)
                 .env("VERUNA_PRIMARY_BINARY", &primary)
                 .env("VERUNA_OUTPUT_DIR", work.path())
