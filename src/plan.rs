@@ -234,23 +234,27 @@ pub fn calculate(project: &Project) -> Result<Plan> {
         tag,
         version,
         bump,
-        platforms: project
-            .config
-            .targets
-            .iter()
-            .map(|t| format!("{}-{}", t.os, t.arch))
-            .collect(),
+        platforms: Vec::new(),
         files: Vec::new(),
         changelog,
     };
-    if plan.version.is_some() {
-        plan.files = artifacts::release_files(&artifacts::specs(project, &plan));
-    }
+    plan.set_targets(project);
     Ok(plan)
 }
 
 impl Plan {
-    pub fn display(&self) -> String {
+    pub fn set_targets(&mut self, project: &Project) {
+        self.platforms = project
+            .targets()
+            .iter()
+            .map(|t| format!("{}-{}", t.os, t.arch))
+            .collect();
+        if self.version.is_some() {
+            self.files = artifacts::release_files(&artifacts::specs(project, self));
+        }
+    }
+
+    pub fn display(&self, project: &Project) -> String {
         let mut output = format!(
             "Исходный коммит: {}\nПредыдущий тег: {}\n",
             self.source_commit,
@@ -262,8 +266,9 @@ impl Plan {
                 self.tag.as_ref().unwrap(),
                 self.platforms.join(", ")
             ));
+            let directory = project.release_name(&version.to_string());
             for file in &self.files {
-                output.push_str(&format!("  releases/{version}/{file}\n"));
+                output.push_str(&format!("  releases/{directory}/{file}\n"));
             }
             output.push('\n');
             output.push_str(&self.changelog);

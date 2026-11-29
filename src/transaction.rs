@@ -12,7 +12,7 @@ use std::{
     path::Path,
 };
 
-pub fn build(project: &Project) -> Result<()> {
+pub fn build(project: &mut Project, ask_platform: bool) -> Result<()> {
     let lock_path = git::common_dir(&project.root)?.join("veruna-pack.lock");
     let lock = OpenOptions::new()
         .read(true)
@@ -22,7 +22,7 @@ pub fn build(project: &Project) -> Result<()> {
         .open(&lock_path)?;
     lock.try_lock_exclusive()
         .context("В этом Git-репозитории уже запущен veruna-pack build")?;
-    execute(project, profiles::run, artifacts::verify)
+    execute(project, ask_platform, profiles::run, artifacts::verify)
 }
 
 fn unchanged(project: &Project, expected: &Plan) -> Result<()> {
@@ -46,17 +46,31 @@ fn unchanged(project: &Project, expected: &Plan) -> Result<()> {
     Ok(())
 }
 
-fn current_release_status(releases: &Path, tag: Option<&str>) -> String {
+fn current_release_status(project: &Project, releases: &Path, tag: Option<&str>) -> String {
     let Some(tag) = tag else {
         return "В истории этой ветки ещё нет релизных тегов.".into();
     };
-    let directory = releases.join(tag.trim_start_matches('v'));
+    let version = tag.trim_start_matches('v');
+    let directory = releases.join(project.release_name(version));
     let path = directory.display();
     let location = match directory.symlink_metadata() {
         Ok(metadata) if metadata.is_dir() => format!("Каталог выпуска: {path}"),
         Ok(_) => format!("По пути выпуска ожидался каталог: {path}"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            format!("Локальный каталог выпуска не найден: {path}")
+            let mut location = format!("Локальный каталог выпуска не найден: {path}");
+            if project.platform.is_none() && project.config.targets.len() > 1 {
+                for target in project.targets() {
+                    let partial = releases.join(target.release_name(version));
+                    if partial.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                        location.push_str(&format!(
+                            "\nКаталог для {}: {}",
+                            target.os,
+                            partial.display()
+                        ));
+                    }
+                }
+            }
+            location
         }
         Err(error) => format!("Не удалось проверить каталог выпуска {path}: {error}"),
     };
@@ -64,20 +78,26 @@ fn current_release_status(releases: &Path, tag: Option<&str>) -> String {
 }
 
 fn execute(
-    project: &Project,
+    project: &mut Project,
+    ask_platform: bool,
     builder: impl Fn(&Project, &Plan, &Path, &Path, &Material) -> Result<()>,
     verify: impl Fn(&Project, &Plan, &Path) -> Result<()>,
 ) -> Result<()> {
-    let plan = plan::calculate(project)?;
+    let mut plan = plan::calculate(project)?;
     let output = project.root.join("releases");
-    let Some(version) = &plan.version else {
+    if plan.version.is_none() {
         println!(
             "Нового выпуска нет\n{}",
-            current_release_status(&output, plan.previous_tag.as_deref())
+            current_release_status(project, &output, plan.previous_tag.as_deref())
         );
         return Ok(());
-    };
+    }
     git::clean(project)?;
+    if ask_platform {
+        project.prompt_platform()?;
+        plan.set_targets(project);
+    }
+    let version = plan.version.as_ref().unwrap();
     if output.try_exists()? {
         ensure!(
             fs::symlink_metadata(&output)?.file_type().is_dir(),
@@ -86,7 +106,7 @@ fn execute(
     } else {
         fs::create_dir(&output)?;
     }
-    let destination = output.join(version.to_string());
+    let destination = output.join(project.release_name(&version.to_string()));
     if destination.try_exists()? {
         verify(project, &plan, &destination)
             .map_err(|error| release_conflict(project, &plan, &destination, error))?;
@@ -191,6 +211,10 @@ fn release_conflict(
         Some(path) => format!("veruna-pack --config {}", shell_path(path)),
         None => "veruna-pack".into(),
     };
+    let platform = project
+        .platform
+        .as_ref()
+        .map_or(String::new(), |t| format!(" --platform {}", t.os));
     let mut message = format!(
         "Существующий выпуск конфликтует с планом или повреждён: {}\n\
          Ожидается версия {}; тег {}; исходный коммит {}\n\n\
@@ -207,13 +231,15 @@ fn release_conflict(
     );
     if let Some(backup) = conflict_backup(destination) {
         message.push_str(&format!(
-            "\nКоманды для варианта 2 (из корня проекта):\n  cd {}\n  mv -n {} {}\n  {cli} build\n",
+            "\nКоманды для варианта 2 (из корня проекта):\n  cd {}\n  mv -n {} {}\n  {cli} build{platform}\n",
             shell_path(&project.root),
             shell_path(destination),
             shell_path(&backup)
         ));
     }
-    message.push_str(&format!("\nДля сверки текущего плана: {cli} plan"));
+    message.push_str(&format!(
+        "\nДля сверки текущего плана: {cli} plan{platform}"
+    ));
     anyhow::anyhow!(message)
 }
 
@@ -257,19 +283,28 @@ mod tests {
     };
     use std::cell::Cell;
 
+    fn execute(
+        project: &Project,
+        builder: impl Fn(&Project, &Plan, &Path, &Path, &Material) -> Result<()>,
+        verify: impl Fn(&Project, &Plan, &Path) -> Result<()>,
+    ) -> Result<()> {
+        super::execute(&mut project.clone(), false, builder, verify)
+    }
+
     #[test]
     fn current_release_reports_the_tag_and_local_directory_when_available() {
-        let temp = tempfile::tempdir().unwrap();
-        let releases = temp.path().join("releases");
+        let f = Fixture::new("1.2.3", false);
+        let project = f.project();
+        let releases = f.root.join("releases");
         let directory = releases.join("1.2.3");
         let tag = Some("v1.2.3");
 
         assert_eq!(
-            current_release_status(&releases, None),
+            current_release_status(&project, &releases, None),
             "В истории этой ветки ещё нет релизных тегов."
         );
         assert_eq!(
-            current_release_status(&releases, tag),
+            current_release_status(&project, &releases, tag),
             format!(
                 "Текущий выпуск: v1.2.3\nЛокальный каталог выпуска не найден: {}",
                 directory.display()
@@ -279,7 +314,7 @@ mod tests {
 
         fs::create_dir_all(&directory).unwrap();
         assert_eq!(
-            current_release_status(&releases, tag),
+            current_release_status(&project, &releases, tag),
             format!(
                 "Текущий выпуск: v1.2.3\nКаталог выпуска: {}",
                 directory.display()
@@ -322,6 +357,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(f.git(&["rev-parse", "v0.3.0"]), tag);
+    }
+
+    #[test]
+    fn platform_choice_is_replayed_in_the_snapshot_and_keeps_releases_independent() -> Result<()> {
+        let f = Fixture::seeded(false);
+        let mut config = f.project().config;
+        config.targets.retain(|target| target.os != "linux");
+        fs::write(f.root.join("release.toml"), toml::to_string(&config)?)?;
+        f.commit("chore: configure desktop targets");
+        let mut project = Project::discover(
+            &f.root,
+            Selection::with_prompt(|_, options, default| {
+                assert_eq!(
+                    options,
+                    ["Все платформы", "Windows (x86_64)", "macOS (aarch64)"]
+                );
+                assert_eq!(default, 0);
+                Ok(1)
+            }),
+        )?;
+        super::execute(
+            &mut project,
+            true,
+            |snapshot, plan, out, cache, key| {
+                assert_eq!(snapshot.targets(), &config.targets[..1]);
+                assert_eq!(plan.platforms, ["windows-x86_64"]);
+                fake_build(snapshot, plan, out, cache, key)
+            },
+            verify_transaction,
+        )?;
+        let partial = f.root.join("releases/0.3.0-windows-x86_64");
+        let sums = fs::read(partial.join("SHA256SUMS"))?;
+        let tag = f.git(&["rev-parse", "v0.3.0"]);
+        assert!(!f.release().exists());
+
+        let mut all = f.project();
+        assert!(all.select_platform("linux").is_err());
+        let all_plan = plan::calculate(&all)?;
+        assert!(verify_transaction(&all, &all_plan, &partial).is_err());
+        execute(&all, fake_build, verify_transaction)?;
+        verify_transaction(&all, &all_plan, &f.release())?;
+        all.select_release_directory(&partial, "0.3.0")?;
+        verify_transaction(&all, &plan::calculate(&all)?, &partial)?;
+        assert_eq!(fs::read(partial.join("SHA256SUMS"))?, sums);
+        assert_eq!(f.git(&["rev-parse", "v0.3.0"]), tag);
+        Ok(())
     }
 
     #[test]
@@ -721,7 +802,7 @@ mod tests {
     #[test]
     fn os_lock_prevents_concurrent_builds() {
         let f = Fixture::seeded(false);
-        let p = f.project();
+        let mut p = f.project();
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -730,7 +811,7 @@ mod tests {
             .open(git::common_dir(&f.root).unwrap().join("veruna-pack.lock"))
             .unwrap();
         lock.try_lock_exclusive().unwrap();
-        assert!(format!("{:#}", build(&p).unwrap_err()).contains("уже запущен"));
+        assert!(format!("{:#}", build(&mut p, true).unwrap_err()).contains("уже запущен"));
     }
 
     #[test]

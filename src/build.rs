@@ -105,7 +105,7 @@ fn preflight(project: &Project, work: &Path) -> Result<()> {
         &probe,
         "pub fn probe() -> usize { std::mem::size_of::<usize>() }\n",
     )?;
-    for target in &project.config.targets {
+    for target in project.targets() {
         if project.config.profile == Profile::Tauri && target.os != "macos" {
             continue;
         }
@@ -118,7 +118,7 @@ fn preflight(project: &Project, work: &Path) -> Result<()> {
             process::capture(process::command(project, &rustc, &project.root).args(["--crate-type=lib", "--emit=metadata", "--target", triple, "--out-dir"]).arg(work).arg(&probe), "проверка стандартной библиотеки Rust").with_context(|| format!("Установите target в выбранный toolchain: rustup target add --toolchain {toolchain} {triple}"))?;
         }
     }
-    let includes = |os: &str| project.config.targets.iter().any(|target| target.os == os);
+    let includes = |os: &str| project.targets().iter().any(|target| target.os == os);
     match project.config.profile {
         Profile::Standalone => {
             if includes("linux") {
@@ -151,7 +151,7 @@ fn standalone(
     let settings = project.config.rust.as_ref().unwrap();
     let app = project.root.join(&project.config.app);
     let rustc = process::tool_path(project, &settings.toolchain, "rustc")?;
-    for target in &project.config.targets {
+    for target in project.targets() {
         let triple = target.rust(&Profile::Standalone);
         let target_dir = cache.join("standalone");
         let mut command = process::cargo(project, &app, &settings.toolchain);
@@ -242,7 +242,7 @@ fn tauri(
     let settings = project.config.tauri.as_ref().unwrap();
     let cargo = process::tool_path(project, &settings.toolchain, "cargo")?;
     let rustc = process::tool_path(project, &settings.toolchain, "rustc")?;
-    for target in &project.config.targets {
+    for target in project.targets() {
         let bundles = match target.os.as_str() {
             "macos" => vec!["app", "dmg"],
             "linux" => vec!["deb", "appimage"],

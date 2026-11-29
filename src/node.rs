@@ -90,8 +90,13 @@ impl Requirements {
         };
         let mut platforms = vec![(os, arch)];
         if project.config.profile == Profile::Tauri {
-            // Linux bundles run on amd64; the Windows cross-build uses a native Linux image.
-            platforms.extend([("linux", "x64"), ("linux", arch)]);
+            for target in project.targets() {
+                match target.os.as_str() {
+                    "linux" => platforms.push(("linux", "x64")),
+                    "windows" => platforms.push(("linux", arch)),
+                    _ => {}
+                }
+            }
         }
         let mut requirements = Self::default();
         let mut found_lock = false;

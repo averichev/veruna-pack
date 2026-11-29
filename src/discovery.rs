@@ -395,7 +395,14 @@ mod tests {
         let config = f.root.join("release.toml");
         fs::write(&config, "targets = [{ os = 'linux', arch = 'x86_64' }]").unwrap();
         f.commit("fix: Исправлена сборка");
-        let project = f.discover().unwrap();
+        let mut project = Project::discover(
+            &f.root,
+            Selection::with_prompt(|_, _, _| panic!("only one platform is configured")),
+        )
+        .unwrap();
+        project.prompt_platform().unwrap();
+        project.select_platform("linux").unwrap();
+        assert_eq!(project.release_name("0.2.5"), "0.2.5");
         let plan = crate::plan::calculate(&project).unwrap();
         let specs = crate::artifacts::specs(&project, &plan);
         assert_eq!(specs.len(), 2);
@@ -513,7 +520,7 @@ mod tests {
         fs::remove_file(f.root.join("release.toml"))?;
         create_tauri_app(&f.root);
         f.commit("feat: Добавлено приложение Tauri");
-        let project = f.discover()?;
+        let mut project = f.discover()?;
         let plan = crate::plan::calculate(&project)?;
         let specs = crate::artifacts::specs(&project, &plan);
         for (os, arch, installer, updater) in [
@@ -536,6 +543,18 @@ mod tests {
                 }
             }
         }
+        project.select_platform("macos")?;
+        let plan = crate::plan::calculate(&project)?;
+        assert_eq!(plan.platforms, ["macos-universal"]);
+        assert_eq!(plan.files.len(), 6);
+        assert!(
+            plan.files
+                .contains(&"sample-desktop-0.3.0-macos-universal.dmg".into())
+        );
+        assert!(
+            plan.files
+                .contains(&"sample-desktop-0.3.0-macos-universal.app.tar.gz.sig".into())
+        );
         Ok(())
     }
 

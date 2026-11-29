@@ -1,5 +1,6 @@
+use crate::config::Target;
 use anyhow::{Context, Result, bail};
-use dialoguer::{Select, theme::ColorfulTheme};
+use dialoguer::{Select, console::style, theme::ColorfulTheme};
 use std::{
     ffi::{OsStr, OsString},
     io::{self, IsTerminal},
@@ -47,6 +48,24 @@ impl Selection {
             prompt: None,
             ..self.clone()
         }
+    }
+
+    pub fn platform<'a>(&self, targets: &'a [Target]) -> Result<Option<&'a Target>> {
+        let Some(select) = self.prompt.filter(|_| targets.len() > 1) else {
+            return Ok(None);
+        };
+        let mut labels = vec!["Все платформы".to_owned()];
+        for target in targets {
+            let os = match target.os.as_str() {
+                "linux" => "Linux",
+                "windows" => "Windows",
+                "macos" => "macOS",
+                os => os,
+            };
+            labels.push(format!("{os} ({})", target.arch));
+        }
+        let index = select("Для какой платформы собрать приложение?", &labels, 0)?;
+        Ok(index.checked_sub(1).map(|i| &targets[i]))
     }
 
     pub fn choose<T: AsRef<OsStr>>(
@@ -115,7 +134,12 @@ impl Selection {
 
 fn prompt(title: &str, labels: &[String], default: usize) -> Result<usize> {
     eprintln!("↑/↓ или Tab/Shift+Tab — перемещение, Enter — выбор, Esc — отмена");
-    Select::with_theme(&ColorfulTheme::default())
+    let theme = ColorfulTheme {
+        active_item_prefix: style("●".to_owned()).for_stderr().green(),
+        inactive_item_prefix: style("○".to_owned()).for_stderr(),
+        ..ColorfulTheme::default()
+    };
+    Select::with_theme(&theme)
         .with_prompt(title)
         .items(labels)
         .default(default)

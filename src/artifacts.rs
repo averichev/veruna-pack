@@ -92,7 +92,7 @@ pub fn specs(project: &Project, plan: &Plan) -> Vec<Spec> {
 fn release_specs(project: &Project, plan: &Plan, legacy_deb_updater: bool) -> Vec<Spec> {
     let version = plan.version.as_ref().unwrap().to_string();
     let mut result = Vec::new();
-    for target in &project.config.targets {
+    for target in project.targets() {
         let name = stem(project, &version, target);
         let mut add = |name: String, roles: &[&str], signed: bool| {
             let signature = signed.then(|| {

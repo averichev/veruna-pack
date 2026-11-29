@@ -25,6 +25,10 @@ pub struct Target {
 }
 
 impl Target {
+    pub fn release_name(&self, version: &str) -> String {
+        format!("{version}-{}-{}", self.os, self.arch)
+    }
+
     pub fn rust(&self, profile: &Profile) -> &str {
         match (profile, self.os.as_str(), self.arch.as_str()) {
             (Profile::Standalone, "linux", "x86_64") => "x86_64-unknown-linux-musl",
@@ -180,6 +184,7 @@ pub struct Project {
     pub config_path: Option<PathBuf>,
     discovery_dir: PathBuf,
     selection: Selection,
+    pub platform: Option<Target>,
     pub config: Config,
     pub identity: Value,
     pub base_version: Version,
@@ -379,12 +384,68 @@ impl Project {
     }
 
     pub fn reload_at(&self, root: PathBuf) -> Result<Self> {
-        Self::from_root(
+        let mut project = Self::from_root(
             root,
             self.config_path.clone(),
             self.discovery_dir.clone(),
             self.selection.replay(),
-        )
+        )?;
+        if let Some(target) = &self.platform {
+            project.select_platform(&target.os)?;
+        }
+        Ok(project)
+    }
+
+    pub fn targets(&self) -> &[Target] {
+        self.platform
+            .as_ref()
+            .map_or(&self.config.targets, std::slice::from_ref)
+    }
+
+    pub fn select_platform(&mut self, os: &str) -> Result<()> {
+        if os == "all" {
+            self.platform = None;
+            return Ok(());
+        }
+        let targets = &self.config.targets;
+        let target = targets.iter().find(|t| t.os == os).with_context(|| {
+            let available: Vec<_> = targets.iter().map(|t| t.os.as_str()).collect();
+            format!(
+                "Платформа {os} недоступна для этого приложения. Доступны {}",
+                available.join(", ")
+            )
+        })?;
+        self.platform = (targets.len() > 1).then(|| target.clone());
+        Ok(())
+    }
+
+    pub fn prompt_platform(&mut self) -> Result<()> {
+        self.platform = self.selection.platform(&self.config.targets)?.cloned();
+        Ok(())
+    }
+
+    pub fn release_name(&self, version: &str) -> String {
+        match &self.platform {
+            Some(target) => target.release_name(version),
+            None => version.to_owned(),
+        }
+    }
+
+    pub fn select_release_directory(&mut self, directory: &Path, version: &str) -> Result<()> {
+        let directory = directory
+            .canonicalize()
+            .with_context(|| format!("Недоступен каталог выпуска {}", directory.display()))?;
+        if let Some(name) = directory.file_name().and_then(|s| s.to_str())
+            && self.config.targets.len() > 1
+        {
+            self.platform = self
+                .config
+                .targets
+                .iter()
+                .find(|t| t.release_name(version) == name)
+                .cloned();
+        }
+        Ok(())
     }
 
     fn from_root(
@@ -507,6 +568,7 @@ impl Project {
             config_path,
             discovery_dir,
             selection,
+            platform: None,
             config,
             identity,
             base_version,

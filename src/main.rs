@@ -23,6 +23,9 @@ struct Cli {
     /// Optional overrides; defaults to release.toml in the Git root when present.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    /// Выбрать платформу из настроек приложения. all включает все настроенные платформы.
+    #[arg(long, global = true, value_parser = ["linux", "windows", "macos", "all"])]
+    platform: Option<String>,
     #[command(subcommand)]
     command: Action,
 }
@@ -44,22 +47,31 @@ fn run() -> Result<()> {
     let args = Cli::parse();
     let selection =
         selection::Selection::for_cli(matches!(args.command, Action::Plan { json: true }));
-    let project = match args.config {
+    let mut project = match args.config {
         Some(path) => config::Project::load(&path, selection)?,
         None => config::Project::discover(&std::env::current_dir()?, selection)?,
     };
+    if let Some(os) = &args.platform {
+        project.select_platform(os)?;
+    }
     match args.command {
         Action::Plan { json } => {
             let plan = plan::calculate(&project)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
-                print!("{}", plan.display());
+                print!("{}", plan.display(&project));
             }
         }
-        Action::Build => transaction::build(&project)?,
+        Action::Build => transaction::build(&mut project, args.platform.is_none())?,
         Action::Verify { directory } => {
-            let plan = plan::calculate(&project)?;
+            let mut plan = plan::calculate(&project)?;
+            if args.platform.is_none()
+                && let Some(version) = &plan.version
+            {
+                project.select_release_directory(&directory, &version.to_string())?;
+                plan.set_targets(&project);
+            }
             artifacts::verify(&project, &plan, &directory)?;
             println!("Проверен выпуск: {}", directory.display());
         }
