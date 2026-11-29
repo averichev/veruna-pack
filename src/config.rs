@@ -61,6 +61,8 @@ impl Target {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_group: Option<String>,
     pub profile: Profile,
     #[serde(default = "dot")]
     pub app: PathBuf,
@@ -230,6 +232,12 @@ impl Config {
             token(&self.slug) && self.slug == self.slug.to_ascii_lowercase(),
             "slug: используйте строчные ASCII-буквы, цифры, '_' и '-'"
         );
+        if let Some(group) = &self.release_group {
+            ensure!(
+                token(group),
+                "release_group: укажите одно имя каталога из ASCII-букв, цифр, '_' и '-'"
+            );
+        }
         relative(&self.app)?;
         if let Some(bundle) = &self.bundle {
             ensure!(
@@ -474,25 +482,26 @@ impl Project {
         Ok(())
     }
 
-    pub fn release_name(&self, version: &str) -> String {
-        self.release_name_for(version, self.platform.as_ref())
-    }
-
-    pub fn release_name_for(&self, version: &str, platform: Option<&Target>) -> String {
-        let flat = match platform {
+    pub fn release_path(&self, version: &str, platform: Option<&Target>) -> PathBuf {
+        let name = match platform {
             Some(target) => target.release_name(version),
             None => version.to_owned(),
         };
+        let releases = Path::new("releases");
+        if let Some(group) = &self.config.release_group {
+            return releases.join(group).join(name);
+        }
+        let flat = releases.join(&name);
         if !self.multiple_profiles {
             return flat;
         }
-        let scoped = format!("{}-{flat}", self.config.slug);
-        let releases = self.root.join("releases");
-        if releases
+        let scoped = releases.join(format!("{}-{name}", self.config.slug));
+        if self
+            .root
             .join(&scoped)
             .symlink_metadata()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            && artifacts::belongs_to(self, &releases.join(&flat))
+            && artifacts::belongs_to(self, &self.root.join(&flat))
         {
             flat
         } else {

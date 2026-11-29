@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use std::{
     fs::{self, File, OpenOptions},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub fn build(project: &mut Project, ask_platform: bool) -> Result<()> {
@@ -43,6 +43,7 @@ fn unchanged(project: &Project, expected: &Plan) -> Result<()> {
             && actual.previous_tag == expected.previous_tag
             && actual.tag == expected.tag
             && actual.version == expected.version
+            && actual.release_dir == expected.release_dir
             && actual.changelog == expected.changelog
             && actual.files == expected.files,
         "Исходники или релизные теги изменились во время сборки; исходный коммит {}",
@@ -51,12 +52,14 @@ fn unchanged(project: &Project, expected: &Plan) -> Result<()> {
     Ok(())
 }
 
-fn current_release_status(project: &Project, releases: &Path, tag: Option<&str>) -> String {
+fn current_release_status(project: &Project, tag: Option<&str>) -> String {
     let Some(tag) = tag else {
         return "В истории этой ветки ещё нет релизных тегов.".into();
     };
     let version = tag.trim_start_matches('v');
-    let directory = releases.join(project.release_name(version));
+    let directory = project
+        .root
+        .join(project.release_path(version, project.platform.as_ref()));
     let path = directory.display();
     let location = match directory.symlink_metadata() {
         Ok(metadata) if metadata.is_dir() => format!("Каталог выпуска: {path}"),
@@ -65,7 +68,9 @@ fn current_release_status(project: &Project, releases: &Path, tag: Option<&str>)
             let mut location = format!("Локальный каталог выпуска не найден: {path}");
             if project.platform.is_none() && project.config.targets.len() > 1 {
                 for target in project.targets() {
-                    let partial = releases.join(project.release_name_for(version, Some(target)));
+                    let partial = project
+                        .root
+                        .join(project.release_path(version, Some(target)));
                     if partial.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                         location.push_str(&format!(
                             "\nКаталог для {}: {}",
@@ -82,6 +87,27 @@ fn current_release_status(project: &Project, releases: &Path, tag: Option<&str>)
     format!("Текущий выпуск: {tag}\n{location}")
 }
 
+fn prepare_output_dir(root: &Path, relative: &Path) -> Result<PathBuf> {
+    let mut directory = root.to_owned();
+    for part in relative {
+        directory.push(part);
+        match fs::create_dir(&directory) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => ensure!(
+                directory.symlink_metadata()?.is_dir(),
+                "{} должен быть каталогом без symlink",
+                directory.display()
+            ),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Не удалось создать каталог {}", directory.display())
+                });
+            }
+        }
+    }
+    Ok(directory)
+}
+
 fn execute(
     project: &mut Project,
     ask_platform: bool,
@@ -89,11 +115,10 @@ fn execute(
     verify: impl Fn(&Project, &Plan, &Path) -> Result<()>,
 ) -> Result<()> {
     let mut plan = plan::calculate(project)?;
-    let output = project.root.join("releases");
     if plan.version.is_none() {
         println!(
             "Нового выпуска нет\n{}",
-            current_release_status(project, &output, plan.previous_tag.as_deref())
+            current_release_status(project, plan.previous_tag.as_deref())
         );
         return Ok(());
     }
@@ -103,15 +128,9 @@ fn execute(
         plan.set_targets(project);
     }
     let version = plan.version.as_ref().unwrap();
-    if output.try_exists()? {
-        ensure!(
-            fs::symlink_metadata(&output)?.file_type().is_dir(),
-            "releases должен быть каталогом без symlink"
-        );
-    } else {
-        fs::create_dir(&output)?;
-    }
-    let destination = output.join(project.release_name(&version.to_string()));
+    let relative = plan.release_dir.as_ref().unwrap();
+    let output = prepare_output_dir(&project.root, relative.parent().unwrap())?;
+    let destination = project.root.join(relative);
     if destination.try_exists()? {
         verify(project, &plan, &destination)
             .map_err(|error| release_conflict(project, &plan, &destination, error))?;
@@ -300,16 +319,16 @@ mod tests {
     fn current_release_reports_the_tag_and_local_directory_when_available() {
         let f = Fixture::new("1.2.3", false);
         let project = f.project();
-        let releases = f.root.join("releases");
+        let releases = project.root.join("releases");
         let directory = releases.join("1.2.3");
         let tag = Some("v1.2.3");
 
         assert_eq!(
-            current_release_status(&project, &releases, None),
+            current_release_status(&project, None),
             "В истории этой ветки ещё нет релизных тегов."
         );
         assert_eq!(
-            current_release_status(&project, &releases, tag),
+            current_release_status(&project, tag),
             format!(
                 "Текущий выпуск: v1.2.3\nЛокальный каталог выпуска не найден: {}",
                 directory.display()
@@ -319,7 +338,7 @@ mod tests {
 
         fs::create_dir_all(&directory).unwrap();
         assert_eq!(
-            current_release_status(&project, &releases, tag),
+            current_release_status(&project, tag),
             format!(
                 "Текущий выпуск: v1.2.3\nКаталог выпуска: {}",
                 directory.display()
@@ -470,8 +489,14 @@ mod tests {
         fs::rename(releases.join("sample-0.3.0"), f.release())?;
         let sums = fs::read(f.release().join("SHA256SUMS"))?;
         let tag = f.git(&["rev-parse", "v0.3.0"]);
-        assert_eq!(server.release_name("0.3.0"), "0.3.0");
-        assert_eq!(client.release_name("0.3.0"), "client-0.3.0");
+        assert_eq!(
+            server.release_path("0.3.0", None),
+            Path::new("releases/0.3.0")
+        );
+        assert_eq!(
+            client.release_path("0.3.0", None),
+            Path::new("releases/client-0.3.0")
+        );
         execute(&client, fake_build, verify_transaction)?;
         let full = releases.join("client-0.3.0");
         assert!(
@@ -504,6 +529,91 @@ mod tests {
         }
         assert_eq!(fs::read(f.release().join("SHA256SUMS"))?, sums);
         assert_eq!(f.git(&["rev-parse", "v0.3.0"]), tag);
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_profiles_plan_build_and_reuse_their_own_directories() -> Result<()> {
+        let f = Fixture::seeded(false);
+        let mut config = f.project().config;
+        config.release_group = Some("batch".into());
+        fs::write(f.root.join("release.toml"), toml::to_string(&config)?)?;
+        let ui = f.root.join("apps/console");
+        fs::create_dir_all(&ui)?;
+        config.slug = "sample-ui".into();
+        config.release_group = Some("interactive".into());
+        fs::write(ui.join("release.toml"), toml::to_string(&config)?)?;
+        f.commit("chore: group release output");
+
+        let batch = f.project();
+        let console = Project::discover(&ui, Selection::default())?;
+        let mut windows = console.clone();
+        windows.select_platform("windows")?;
+        let builds = [
+            (&batch, Path::new("releases/batch/0.3.0")),
+            (&console, Path::new("releases/interactive/0.3.0")),
+            (
+                &windows,
+                Path::new("releases/interactive/0.3.0-windows-x86_64"),
+            ),
+        ];
+        for (project, path) in builds {
+            let plan = plan::calculate(project)?;
+            assert_eq!(plan.release_dir.as_deref(), Some(path));
+            assert!(
+                plan.display()
+                    .contains(&path.join("release.json").display().to_string())
+            );
+            assert!(!f.root.join(path).exists());
+            execute(project, fake_build, verify_transaction)?;
+        }
+        let partial = console.root.join(builds[2].1);
+        let mut detected =
+            Project::discover_profile(&f.root, Selection::default(), Some(&partial))?;
+        detected.select_release_directory(&partial, "0.3.0")?;
+        assert_eq!(detected.config.slug, console.config.slug);
+        assert_eq!(detected.platform, windows.platform);
+        assert!(
+            current_release_status(&detected, Some("v0.3.0"))
+                .contains(&partial.display().to_string())
+        );
+
+        fs::remove_file(f.temp.path().join("test-key.pem"))?;
+        for (project, _) in builds {
+            execute(
+                project,
+                |_, _, _, _, _| panic!("already built"),
+                verify_transaction,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_symlinks_cannot_redirect_grouped_builds() -> Result<()> {
+        let f = Fixture::seeded(false);
+        let mut config = f.project().config;
+        config.release_group = Some("batch".into());
+        fs::write(f.root.join("release.toml"), toml::to_string(&config)?)?;
+        f.commit("chore: group release output");
+        let project = f.project();
+        let outside = f.temp.path().join("outside");
+        fs::create_dir(&outside)?;
+        let releases = f.root.join("releases");
+        for link in [&releases, &releases.join("batch")] {
+            fs::create_dir_all(link.parent().unwrap())?;
+            std::os::unix::fs::symlink(&outside, link)?;
+            let error = execute(
+                &project,
+                |_, _, _, _, _| panic!("unexpected build"),
+                verify_transaction,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("без symlink"));
+            assert_eq!(fs::read_dir(&outside)?.count(), 0);
+            fs::remove_file(link)?;
+        }
         Ok(())
     }
 

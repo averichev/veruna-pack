@@ -9,7 +9,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::LazyLock,
 };
 
@@ -19,6 +19,7 @@ pub struct Plan {
     pub previous_tag: Option<String>,
     pub tag: Option<String>,
     pub version: Option<Version>,
+    pub release_dir: Option<PathBuf>,
     pub bump: Option<String>,
     pub platforms: Vec<String>,
     pub files: Vec<String>,
@@ -233,6 +234,7 @@ pub fn calculate(project: &Project) -> Result<Plan> {
         previous_tag: previous.map(|(_, t, _)| t.clone()),
         tag,
         version,
+        release_dir: None,
         bump,
         platforms: Vec::new(),
         files: Vec::new(),
@@ -249,12 +251,14 @@ impl Plan {
             .iter()
             .map(|t| format!("{}-{}", t.os, t.arch))
             .collect();
-        if self.version.is_some() {
+        if let Some(version) = &self.version {
+            self.release_dir =
+                Some(project.release_path(&version.to_string(), project.platform.as_ref()));
             self.files = artifacts::release_files(&artifacts::specs(project, self));
         }
     }
 
-    pub fn display(&self, project: &Project) -> String {
+    pub fn display(&self) -> String {
         let mut output = format!(
             "Исходный коммит: {}\nПредыдущий тег: {}\n",
             self.source_commit,
@@ -266,9 +270,9 @@ impl Plan {
                 self.tag.as_ref().unwrap(),
                 self.platforms.join(", ")
             ));
-            let directory = project.release_name(&version.to_string());
+            let directory = self.release_dir.as_ref().unwrap();
             for file in &self.files {
-                output.push_str(&format!("  releases/{directory}/{file}\n"));
+                output.push_str(&format!("  {}\n", directory.join(file).display()));
             }
             output.push('\n');
             output.push_str(&self.changelog);

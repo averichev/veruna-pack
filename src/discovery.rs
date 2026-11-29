@@ -454,7 +454,10 @@ mod tests {
         .unwrap();
         project.prompt_platform().unwrap();
         project.select_platform("linux").unwrap();
-        assert_eq!(project.release_name("0.2.5"), "0.2.5");
+        assert_eq!(
+            project.release_path("0.2.5", None),
+            Path::new("releases/0.2.5")
+        );
         let plan = crate::plan::calculate(&project).unwrap();
         let specs = crate::artifacts::specs(&project, &plan);
         assert_eq!(specs.len(), 2);
@@ -463,6 +466,20 @@ mod tests {
 
         fs::write(config, "targets = []").unwrap();
         assert!(f.discover().is_err());
+    }
+
+    #[test]
+    fn release_group_is_a_single_directory_name() {
+        let f = Fixture::new("0.2.4", false);
+        f.use_defaults();
+        for group in ["", ".", "..", "/tmp", "../outside", "one/two", ".work-test"] {
+            fs::write(
+                f.root.join("release.toml"),
+                format!("release_group = '{group}'"),
+            )
+            .unwrap();
+            assert!(format!("{:#}", f.discover().unwrap_err()).contains("release_group"));
+        }
     }
 
     #[test]

@@ -65,7 +65,7 @@ fn run() -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
-                print!("{}", plan.display(&project));
+                print!("{}", plan.display());
             }
         }
         Action::Build => transaction::build(&mut project, args.platform.is_none())?,
