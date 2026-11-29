@@ -1,6 +1,6 @@
 [package]
 name = "veruna-pack"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.91"
 description = "Local, signed multi-platform application releases from Conventional Commits"

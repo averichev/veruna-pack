@@ -69,6 +69,8 @@ pub struct Config {
     pub frontend: Option<Frontend>,
     pub rust: Option<Rust>,
     pub tauri: Option<Tauri>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<Bundle>,
     pub signing: Signing,
 }
 
@@ -101,6 +103,8 @@ fn enabled() -> bool {
 pub struct Rust {
     pub binary: String,
     pub version_env: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_extension: Option<String>,
     #[serde(default = "stable")]
     pub toolchain: String,
     #[serde(default)]
@@ -110,6 +114,41 @@ pub struct Rust {
 }
 fn version_args() -> Vec<String> {
     vec!["--version".into()]
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bundle {
+    pub script: PathBuf,
+    pub artifacts: Vec<BundleArtifact>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleArtifact {
+    pub name: String,
+    pub kind: BundleKind,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BundleKind {
+    Executable,
+    TarGz,
+}
+
+impl BundleArtifact {
+    pub fn filename(&self, version: &str, target: &Target) -> String {
+        let suffix = match self.kind {
+            BundleKind::Executable if target.os == "windows" => ".exe",
+            BundleKind::Executable => "",
+            BundleKind::TarGz => ".tar.gz",
+        };
+        format!(
+            "{}-{version}-{}-{}{suffix}",
+            self.name, target.os, target.arch
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -186,6 +225,22 @@ impl Config {
             "slug: используйте строчные ASCII-буквы, цифры, '_' и '-'"
         );
         relative(&self.app)?;
+        if let Some(bundle) = &self.bundle {
+            ensure!(
+                self.profile == Profile::Standalone,
+                "[bundle] требует профиль standalone"
+            );
+            relative(&bundle.script)?;
+            ensure!(!bundle.artifacts.is_empty(), "Укажите bundle.artifacts");
+            let mut names = BTreeSet::from([self.slug.as_str()]);
+            for artifact in &bundle.artifacts {
+                ensure!(
+                    token(&artifact.name) && names.insert(&artifact.name),
+                    "Некорректное или повторяющееся имя артефакта: {}",
+                    artifact.name
+                );
+            }
+        }
         for p in &self.exclude {
             relative(p)?;
             ensure!(
@@ -235,6 +290,9 @@ impl Config {
                     .as_ref()
                     .context("Для standalone требуется [rust]")?;
                 ensure!(self.tauri.is_none(), "[tauri] несовместим с standalone");
+                if let Some(ext) = &r.linux_extension {
+                    ensure!(token(ext), "Некорректное расширение rust.linux_extension");
+                }
                 ensure!(
                     token(&r.binary) && env_name(&r.version_env) && toolchain(&r.toolchain),
                     "Неверные параметры [rust]"
@@ -367,6 +425,7 @@ impl Project {
         for path in std::iter::once(&config.app)
             .chain(config.frontend.iter().map(|f| &f.path))
             .chain(config.signing.identity.iter())
+            .chain(config.bundle.iter().map(|b| &b.script))
         {
             let resolved = match root.join(path).canonicalize() {
                 Err(error)
@@ -381,6 +440,13 @@ impl Project {
                 resolved.starts_with(&canonical_root),
                 "Путь через symlink выходит за пределы Git-репозитория: {}",
                 path.display()
+            );
+        }
+        if let Some(bundle) = &config.bundle {
+            ensure!(
+                root.join(&bundle.script).is_file(),
+                "Ожидается файл {}",
+                bundle.script.display()
             );
         }
         let (identity, base_version) = match config.profile {

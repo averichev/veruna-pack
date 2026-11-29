@@ -196,16 +196,31 @@ fn standalone(
             settings.binary,
             if target.os == "windows" { ".exe" } else { "" }
         ));
-        let name = format!(
-            "{}{}",
-            artifacts::stem(project, version, target),
-            match target.os.as_str() {
-                "windows" => ".exe",
-                "macos" => ".tool",
-                _ => "",
+        let primary = output.join(artifacts::standalone_name(project, version, target));
+        fs::copy(binary, &primary)?;
+        if let Some(bundle) = &project.config.bundle {
+            let work = tempfile::tempdir_in(output.parent().unwrap())?;
+            let mut script = process::command(project, "bash", &project.root);
+            process::prepend_path(&mut script, Path::new(&rustc).parent().unwrap())?;
+            script
+                .arg(project.root.join(&bundle.script))
+                .env("VERUNA_RELEASE_VERSION", version)
+                .env("VERUNA_RUST_TARGET", triple)
+                .env("VERUNA_PRIMARY_BINARY", &primary)
+                .env("VERUNA_OUTPUT_DIR", work.path())
+                .env("CARGO_TARGET_DIR", &target_dir)
+                .env("RUSTC", &rustc);
+            process::run(
+                &mut script,
+                &format!("{} ({triple})", bundle.script.display()),
+            )?;
+            for artifact in &bundle.artifacts {
+                let name = artifact.filename(version, target);
+                let file = work.path().join(&name);
+                artifacts::regular(&file)?;
+                fs::rename(file, output.join(name))?;
             }
-        );
-        fs::copy(binary, output.join(name))?;
+        }
     }
     Ok(())
 }

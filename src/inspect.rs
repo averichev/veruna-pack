@@ -150,6 +150,9 @@ fn target(spec: &Spec) -> Target {
 pub fn verify(project: &Project, plan: &Plan, directory: &Path, spec: &Spec) -> Result<()> {
     let file = directory.join(&spec.name);
     let version = plan.version.as_ref().unwrap().to_string();
+    if spec.roles == ["archive"] {
+        return verify_tar_gz(&file);
+    }
     if project.config.profile == Profile::Standalone {
         let bytes = fs::read(&file)?;
         executable(&bytes, &target(spec), true)?;
@@ -159,11 +162,13 @@ pub fn verify(project: &Project, plan: &Plan, directory: &Path, spec: &Spec) -> 
         );
         let native_os = std::env::consts::OS;
         if spec.os == native_os && spec.arch == std::env::consts::ARCH {
-            let output = process::capture(
-                process::command(project, &file, directory)
-                    .args(&project.config.rust.as_ref().unwrap().version_args),
-                "проверка версии нативного бинарника",
-            )?;
+            let mut command = process::command(project, &file, directory);
+            if spec.signature.is_some() {
+                command.args(&project.config.rust.as_ref().unwrap().version_args);
+            } else {
+                command.arg("--version");
+            }
+            let output = process::capture(&mut command, "проверка версии нативного бинарника")?;
             let words: Vec<_> = output
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
                 .collect();
@@ -226,6 +231,20 @@ pub fn verify(project: &Project, plan: &Plan, directory: &Path, spec: &Spec) -> 
         }
         _ => unreachable!(),
     }
+    Ok(())
+}
+
+fn verify_tar_gz(file: &Path) -> Result<()> {
+    let mut archive = tar::Archive::new(flate2::read::MultiGzDecoder::new(fs::File::open(file)?));
+    let mut count = 0;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        std::io::copy(&mut entry, &mut std::io::sink())?;
+        count += 1;
+    }
+    ensure!(count > 0, "Пустой tar.gz");
+    // tar stops at the end marker; read through the gzip trailer to verify its checksum.
+    std::io::copy(&mut archive.into_inner(), &mut std::io::sink())?;
     Ok(())
 }
 
@@ -489,6 +508,26 @@ fn verify_nsis_payload(project: &Project, directory: &Path, spec: &Spec) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tar_gz_requires_entries_and_a_valid_gzip_trailer() -> Result<()> {
+        use flate2::{Compression, write::GzEncoder};
+        let file = tempfile::NamedTempFile::new()?;
+        let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(4);
+        header.set_cksum();
+        tar.append_data(&mut header, "record", &b"data"[..])?;
+        let bytes = tar.into_inner()?.finish()?;
+        fs::write(file.path(), &bytes)?;
+        verify_tar_gz(file.path())?;
+        fs::write(file.path(), &bytes[..bytes.len() - 4])?;
+        assert!(verify_tar_gz(file.path()).is_err());
+        let empty = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        fs::write(file.path(), empty.into_inner()?.finish()?)?;
+        assert!(verify_tar_gz(file.path()).is_err());
+        Ok(())
+    }
+
     #[test]
     fn native_binary_is_inspected_and_wrong_architecture_is_rejected() {
         let bytes = fs::read(std::env::current_exe().unwrap()).unwrap();

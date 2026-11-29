@@ -1,5 +1,5 @@
 use crate::{
-    config::{Profile, Project, Target, stable_version},
+    config::{BundleKind, Profile, Project, Target, stable_version},
     inspect,
     plan::Plan,
     signing,
@@ -68,6 +68,23 @@ pub fn stem(project: &Project, version: &str, target: &Target) -> String {
     )
 }
 
+pub fn standalone_name(project: &Project, version: &str, target: &Target) -> String {
+    let ext = match target.os.as_str() {
+        "windows" => Some("exe"),
+        "macos" => Some("tool"),
+        _ => project
+            .config
+            .rust
+            .as_ref()
+            .and_then(|r| r.linux_extension.as_deref()),
+    };
+    let name = stem(project, version, target);
+    match ext {
+        Some(ext) => format!("{name}.{ext}"),
+        None => name,
+    }
+}
+
 pub fn specs(project: &Project, plan: &Plan) -> Vec<Spec> {
     release_specs(project, plan, false)
 }
@@ -108,18 +125,22 @@ fn release_specs(project: &Project, plan: &Plan, legacy_deb_updater: bool) -> Ve
             }
         };
         match (&project.config.profile, target.os.as_str()) {
-            (Profile::Standalone, os) => add(
-                format!(
-                    "{name}{}",
-                    match os {
-                        "windows" => ".exe",
-                        "macos" => ".tool",
-                        _ => "",
+            (Profile::Standalone, _) => {
+                add(
+                    standalone_name(project, &version, target),
+                    &["executable", "updater"],
+                    true,
+                );
+                if let Some(bundle) = &project.config.bundle {
+                    for artifact in &bundle.artifacts {
+                        let role = match artifact.kind {
+                            BundleKind::Executable => "executable",
+                            BundleKind::TarGz => "archive",
+                        };
+                        add(artifact.filename(&version, target), &[role], false);
                     }
-                ),
-                &["executable", "updater"],
-                true,
-            ),
+                }
+            }
             (Profile::Tauri, "macos") => {
                 add(format!("{name}.dmg"), &["installer"], false);
                 add(format!("{name}.app.tar.gz"), &["updater"], true);
@@ -407,6 +428,45 @@ mod tests {
         test_support::{Fixture, verify_transaction},
     };
     use base64::{Engine, engine::general_purpose::STANDARD};
+
+    #[test]
+    fn declared_companions_are_required_and_hashed_with_the_signed_release() -> Result<()> {
+        let fixture = Fixture::seeded(false);
+        let config = fixture.root.join("release.toml");
+        let base = fs::read_to_string(&config)?;
+        let bundle = r#"
+[bundle]
+script = 'package.sh'
+artifacts = [{name='admin', kind='executable'}, {name='assets', kind='tar-gz'}]
+"#;
+        fs::write(fixture.root.join("package.sh"), "exit 0")?;
+        fs::write(&config, base + bundle)?;
+        fixture.commit("chore: describe bundle");
+        let project = fixture.discover()?;
+        let plan = crate::plan::calculate(&project)?;
+        let output = fixture.release();
+        fs::create_dir_all(&output)?;
+        let material = signing::Material::load(&project)?;
+        crate::test_support::fake_build(&project, &plan, &output, &output, &material)?;
+        finish(&project, &plan, &output, &material)?;
+        verify_transaction(&project, &plan, &output)?;
+        let (manifest, _) = read_manifest(&output.join("release.json"))?;
+        for (name, role) in [
+            ("admin-0.3.0-linux-x86_64", "executable"),
+            ("assets-0.3.0-linux-x86_64.tar.gz", "archive"),
+        ] {
+            let artifact = manifest.artifacts.iter().find(|a| a.name == name).unwrap();
+            assert_eq!(artifact.roles, [role]);
+            assert!(artifact.signature.is_none());
+            assert!(plan.files.contains(&name.to_owned()));
+        }
+        let archive = output.join("assets-0.3.0-linux-x86_64.tar.gz");
+        fs::write(&archive, "modified")?;
+        assert!(verify_transaction(&project, &plan, &output).is_err());
+        fs::remove_file(archive)?;
+        assert!(finish(&project, &plan, &output, &material).is_err());
+        Ok(())
+    }
 
     #[test]
     fn tauri_linux_verifies_signed_appimages_and_legacy_deb_releases() -> Result<()> {
