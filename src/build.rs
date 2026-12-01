@@ -1,6 +1,6 @@
 use crate::{
     artifacts,
-    config::{Profile, Project, Target},
+    config::{Profile, Project, Target, WindowsAbi},
     node::{self, Runtime},
     plan::Plan,
     process,
@@ -112,7 +112,7 @@ fn preflight(project: &Project, work: &Path) -> Result<()> {
         let targets = if target.arch == "universal" {
             vec!["aarch64-apple-darwin", "x86_64-apple-darwin"]
         } else {
-            vec![target.rust(&project.config.profile)]
+            vec![target.rust(&project.config)]
         };
         for triple in targets {
             process::capture(process::command(project, &rustc, &project.root).args(["--crate-type=lib", "--emit=metadata", "--target", triple, "--out-dir"]).arg(work).arg(&probe), "проверка стандартной библиотеки Rust").with_context(|| format!("Установите target в выбранный toolchain: rustup target add --toolchain {toolchain} {triple}"))?;
@@ -126,8 +126,13 @@ fn preflight(project: &Project, work: &Path) -> Result<()> {
                 check(project, "cargo-zigbuild", &["--version"])?;
             }
             if includes("windows") {
-                check(project, "x86_64-w64-mingw32-gcc", &["--version"])?;
-                check(project, "x86_64-w64-mingw32-ar", &["--version"])?;
+                match project.config.rust.as_ref().unwrap().windows_abi {
+                    WindowsAbi::Gnu => {
+                        check(project, "x86_64-w64-mingw32-gcc", &["--version"])?;
+                        check(project, "x86_64-w64-mingw32-ar", &["--version"])?;
+                    }
+                    WindowsAbi::Msvc => check(project, "cargo-xwin", &["--version"])?,
+                }
             }
         }
         Profile::Tauri => {
@@ -152,19 +157,32 @@ fn standalone(
     let app = project.root.join(&project.config.app);
     let rustc = process::tool_path(project, &settings.toolchain, "rustc")?;
     for target in project.targets() {
-        let triple = target.rust(&Profile::Standalone);
+        let triple = target.rust(&project.config);
         let target_dir = cache.join("standalone");
         let mut command = process::cargo(project, &app, &settings.toolchain);
         if let Some(node) = node {
             node.apply(&mut command)?;
         }
+        match (target.os.as_str(), settings.windows_abi) {
+            ("linux", _) => command.arg("zigbuild"),
+            ("windows", WindowsAbi::Msvc) => command.args([
+                "xwin",
+                "build",
+                "--config",
+                r#"target.x86_64-pc-windows-msvc.rustflags=["-C", "target-feature=+crt-static"]"#,
+            ]),
+            ("windows", WindowsAbi::Gnu) => command
+                .arg("build")
+                .env("CC_x86_64_pc_windows_gnu", "x86_64-w64-mingw32-gcc")
+                .env("AR_x86_64_pc_windows_gnu", "x86_64-w64-mingw32-ar")
+                .env(
+                    "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER",
+                    "x86_64-w64-mingw32-gcc",
+                ),
+            _ => command.arg("build"),
+        };
         command
             .args([
-                if target.os == "linux" {
-                    "zigbuild"
-                } else {
-                    "build"
-                },
                 "--locked",
                 "--release",
                 "--bin",
@@ -180,15 +198,6 @@ fn standalone(
             .env("VERUNA_RELEASE_VERSION", version);
         if !settings.features.is_empty() {
             command.arg("--features").arg(settings.features.join(","));
-        }
-        if target.os == "windows" {
-            command
-                .env("CC_x86_64_pc_windows_gnu", "x86_64-w64-mingw32-gcc")
-                .env("AR_x86_64_pc_windows_gnu", "x86_64-w64-mingw32-ar")
-                .env(
-                    "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER",
-                    "x86_64-w64-mingw32-gcc",
-                );
         }
         process::run(&mut command, &format!("Cargo {triple}"))?;
         let binary = target_dir.join(triple).join("release").join(format!(
@@ -263,7 +272,7 @@ fn tauri(
         let bundle_root = if target.os == "macos" {
             let target_dir = cache.join("tauri-macos");
             let bundle_root = target_dir
-                .join(target.rust(&Profile::Tauri))
+                .join(target.rust(&project.config))
                 .join("release/bundle");
             if bundle_root.exists() {
                 fs::remove_dir_all(&bundle_root)?;
@@ -277,7 +286,7 @@ fn tauri(
                 "--config",
                 &override_name,
                 "--target",
-                target.rust(&Profile::Tauri),
+                target.rust(&project.config),
                 "--bundles",
                 "app,dmg",
                 "--",

@@ -29,10 +29,15 @@ impl Target {
         format!("{version}-{}-{}", self.os, self.arch)
     }
 
-    pub fn rust(&self, profile: &Profile) -> &str {
-        match (profile, self.os.as_str(), self.arch.as_str()) {
+    pub fn rust(&self, config: &Config) -> &'static str {
+        match (&config.profile, self.os.as_str(), self.arch.as_str()) {
             (Profile::Standalone, "linux", "x86_64") => "x86_64-unknown-linux-musl",
-            (Profile::Standalone, "windows", "x86_64") => "x86_64-pc-windows-gnu",
+            (Profile::Standalone, "windows", "x86_64") => {
+                match config.rust.as_ref().unwrap().windows_abi {
+                    WindowsAbi::Gnu => "x86_64-pc-windows-gnu",
+                    WindowsAbi::Msvc => "x86_64-pc-windows-msvc",
+                }
+            }
             (Profile::Tauri, "linux", "x86_64") => "x86_64-unknown-linux-gnu",
             (Profile::Tauri, "windows", "x86_64") => "x86_64-pc-windows-msvc",
             (_, "macos", "aarch64") => "aarch64-apple-darwin",
@@ -111,6 +116,8 @@ pub struct Rust {
     pub version_env: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_extension: Option<String>,
+    #[serde(default, skip_serializing_if = "WindowsAbi::is_gnu")]
+    pub windows_abi: WindowsAbi,
     #[serde(default = "stable")]
     pub toolchain: String,
     #[serde(default)]
@@ -118,8 +125,23 @@ pub struct Rust {
     #[serde(default = "version_args")]
     pub version_args: Vec<String>,
 }
+
 fn version_args() -> Vec<String> {
     vec!["--version".into()]
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowsAbi {
+    #[default]
+    Gnu,
+    Msvc,
+}
+
+impl WindowsAbi {
+    fn is_gnu(&self) -> bool {
+        *self == Self::Gnu
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

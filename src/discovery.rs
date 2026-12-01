@@ -441,6 +441,31 @@ mod tests {
     }
 
     #[test]
+    fn windows_abi_preserves_existing_profiles_and_selects_the_msvc_target() -> Result<()> {
+        let f = Fixture::new("0.2.4", false);
+        f.use_defaults();
+        let windows_target = |project: &mut Project| -> Result<_> {
+            project.select_platform("windows")?;
+            Ok(project.targets()[0].rust(&project.config))
+        };
+        let mut defaults = f.discover()?;
+        assert_eq!(windows_target(&mut defaults)?, "x86_64-pc-windows-gnu");
+        assert!(
+            serde_json::to_value(&defaults.config)?
+                .pointer("/rust/windows_abi")
+                .is_none()
+        );
+        let path = f.root.join("release.toml");
+        fs::write(&path, "[rust]\nwindows_abi = 'gnu'")?;
+        assert_eq!(f.discover()?.fingerprint, defaults.fingerprint);
+        fs::write(path, "[rust]\nwindows_abi = 'msvc'")?;
+        let mut msvc = f.discover()?;
+        assert_eq!(windows_target(&mut msvc)?, "x86_64-pc-windows-msvc");
+        assert_ne!(msvc.fingerprint, defaults.fingerprint);
+        Ok(())
+    }
+
+    #[test]
     fn linux_only_release_contains_the_executable_and_its_signature() {
         let f = Fixture::new("0.2.4", false);
         f.use_defaults();

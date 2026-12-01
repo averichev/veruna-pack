@@ -42,7 +42,7 @@ make update
 достаточно одной этой команды; она не выполняет `git pull`. Другой каталог
 установки: `make update PREFIX="$HOME/my-tools"` — бинарник окажется в его `bin/`.
 
-Для Linux в профиле standalone нужны Zig и cargo-zigbuild 0.23.0, для Windows нужен MinGW-w64.
+Для Linux в профиле standalone нужны Zig и cargo-zigbuild 0.23.0. Для Windows по умолчанию используется MinGW-w64.
 Следующие команды готовят Mac для всех трёх платформ.
 
 ```sh
@@ -53,8 +53,13 @@ rustup target add --toolchain stable aarch64-apple-darwin \
   x86_64-unknown-linux-musl x86_64-pc-windows-gnu
 ```
 
-Linux собирается статически через Zig/musl, Windows — через MinGW,
-macOS — через Apple SDK. Для Tauri нужны `brew install sevenzip` (7zz читает
+Если нативные зависимости приложения поставляются для MSVC, задайте
+`windows_abi = "msvc"` в секции `[rust]` профиля. Установите LLVM,
+`cargo-xwin` и цель `x86_64-pc-windows-msvc` в выбранный Rust toolchain.
+VerunaPack использует `cargo xwin build` со статическим CRT. Нативные
+библиотеки такого проекта также должны поддерживать статический CRT (`/MT`).
+
+Linux собирается статически через Zig/musl, macOS — через Apple SDK. Для Tauri нужны `brew install sevenzip` (7zz читает
 метаданные AppImage и проверяет приложение внутри NSIS), Docker Desktop с Buildx и работающим
 Linux VM, а также `aarch64-apple-darwin` и `x86_64-apple-darwin` в выбранном
 toolchain. Docker собирает Linux amd64 на Ubuntu 22.04; Windows x64 собирается
