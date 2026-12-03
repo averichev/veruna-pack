@@ -1,14 +1,14 @@
 use crate::{
     artifacts, build as profiles,
-    config::Project,
+    config::{Project, ReleaseLayout},
     git,
     plan::{self, Plan},
     signing::Material,
 };
 use anyhow::{Context, Result, ensure};
-use fs2::FileExt;
 use std::{
-    fs::{self, File, OpenOptions},
+    fmt::Display,
+    fs::{self, File, TryLockError},
     path::{Path, PathBuf},
 };
 
@@ -18,16 +18,25 @@ pub fn build(project: &mut Project, ask_platform: bool) -> Result<()> {
         project.config.slug,
         project.config.app.display()
     );
-    let lock_path = git::common_dir(&project.root)?.join("veruna-pack.lock");
-    let lock = OpenOptions::new()
+    execute(project, ask_platform, profiles::run, artifacts::verify)
+}
+
+fn open_lock(path: &Path) -> Result<File> {
+    File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&lock_path)?;
-    lock.try_lock_exclusive()
-        .context("В этом Git-репозитории уже запущен veruna-pack build")?;
-    execute(project, ask_platform, profiles::run, artifacts::verify)
+        .open(path)
+        .with_context(|| format!("Не удалось открыть файл блокировки {}", path.display()))
+}
+
+fn require_lock(result: Result<(), TryLockError>, busy: impl Display) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => anyhow::bail!("{busy}"),
+        Err(TryLockError::Error(error)) => Err(error).context("Не удалось установить блокировку"),
+    }
 }
 
 fn unchanged(project: &Project, expected: &Plan) -> Result<()> {
@@ -46,7 +55,7 @@ fn unchanged(project: &Project, expected: &Plan) -> Result<()> {
             && actual.release_dir == expected.release_dir
             && actual.changelog == expected.changelog
             && actual.files == expected.files,
-        "Исходники или релизные теги изменились во время сборки; исходный коммит {}",
+        "Исходники или релизные теги изменились во время сборки коммита {}. Повторите build для нового плана.",
         expected.source_commit
     );
     Ok(())
@@ -114,7 +123,33 @@ fn execute(
     builder: impl Fn(&Project, &Plan, &Path, &Path, &Material) -> Result<()>,
     verify: impl Fn(&Project, &Plan, &Path) -> Result<()>,
 ) -> Result<()> {
-    let mut plan = plan::calculate(project)?;
+    let common = git::common_dir(&project.root)?;
+    // Older CLIs take this lock exclusively for the whole build.
+    let legacy = open_lock(&common.join("veruna-pack.lock"))?;
+    require_lock(
+        legacy.try_lock_shared(),
+        "В этом Git-репозитории уже запущен veruna-pack build предыдущей версии. Дождитесь его завершения.",
+    )?;
+    let (scope, description) = match project.release_layout() {
+        ReleaseLayout::Flat => (String::new(), "этого репозитория".to_owned()),
+        ReleaseLayout::Prefixed(slug) => (format!("app-{slug}"), format!("приложения {slug}")),
+        ReleaseLayout::Grouped(group) => (format!("group-{group}"), format!("группы {group}")),
+    };
+    let locks = common.join("veruna-pack-locks");
+    let scope_dir = locks.join(&scope);
+    fs::create_dir_all(&scope_dir)?;
+    let build_lock = open_lock(&scope_dir.join("build.lock"))?;
+    require_lock(
+        build_lock.try_lock(),
+        format_args!("Для {description} уже запущен veruna-pack build"),
+    )?;
+
+    let publication = locks.join("publish.lock");
+    let mut plan = {
+        let lock = open_lock(&publication)?;
+        lock.lock_shared()?;
+        plan::calculate(project)?
+    };
     if plan.version.is_none() {
         println!(
             "Нового выпуска нет\n{}",
@@ -127,18 +162,13 @@ fn execute(
         project.prompt_platform()?;
         plan.set_targets(project);
     }
-    let version = plan.version.as_ref().unwrap();
     let relative = plan.release_dir.as_ref().unwrap();
     let output = prepare_output_dir(&project.root, relative.parent().unwrap())?;
     let destination = project.root.join(relative);
     if destination.try_exists()? {
         verify(project, &plan, &destination)
             .map_err(|error| release_conflict(project, &plan, &destination, error))?;
-        unchanged(project, &plan)?;
-        eprintln!(
-            "veruna-pack: выпуск {version} для коммита {} уже собран и проверен",
-            plan.source_commit
-        );
+        finalize(project, &plan, &publication, &destination, None)?;
     } else {
         // Private keys are loaded only for a new build; verification/recovery needs public keys only.
         let material = Material::load(project)?;
@@ -162,26 +192,21 @@ fn execute(
         );
         let staged = work.path().join("release");
         fs::create_dir(&staged)?;
-        let cache = git::common_dir(&project.root)?.join("veruna-pack-cache");
+        let cache = common.join("veruna-pack-cache").join(scope);
         let result = (|| -> Result<()> {
             builder(&staged_project, &plan, &staged, &cache, &material)?;
             artifacts::finish(&staged_project, &plan, &staged, &material)?;
             verify(&staged_project, &plan, &staged)?;
-            unchanged(project, &plan)?;
             for entry in fs::read_dir(&staged)? {
                 File::open(entry?.path())?.sync_all()?;
             }
             File::open(&staged)?.sync_all()?;
-            ensure!(
-                !destination.try_exists()?,
-                "Каталог назначения появился во время сборки; сохранён без изменений"
-            );
-            publish(&staged, &destination)
-                .context("Не удалось атомарно сохранить выпуск без перезаписи")?;
-            File::open(&output)?.sync_all()?;
-            Ok(())
+            finalize(project, &plan, &publication, &destination, Some(&staged))
         })();
         if let Err(error) = result {
+            if !staged.exists() {
+                return Err(error);
+            }
             let diagnostics = work.keep();
             return Err(error).with_context(|| {
                 format!(
@@ -192,8 +217,6 @@ fn execute(
         }
     }
     let tag = plan.tag.as_ref().unwrap();
-    git::annotate(project, tag, &plan.source_commit, &plan.changelog)
-        .context("Готовый выпуск сохранён. Повторите build, чтобы завершить локальный тег")?;
     if project.config.push_tag {
         eprintln!(
             "veruna-pack: параметр push_tag устарел. Тег {tag} сохранён только в локальном Git."
@@ -206,6 +229,42 @@ fn execute(
         plan.changelog
     );
     Ok(())
+}
+
+fn finalize(
+    project: &Project,
+    plan: &Plan,
+    publication: &Path,
+    destination: &Path,
+    staged: Option<&Path>,
+) -> Result<()> {
+    // Recheck the plan, publish the directory and set the shared tag as one critical section.
+    let lock = open_lock(publication)?;
+    lock.lock()?;
+    unchanged(project, plan)?;
+    if let Some(staged) = staged {
+        ensure!(
+            !destination.try_exists()?,
+            "Каталог назначения появился во время сборки: {}",
+            destination.display()
+        );
+        publish(staged, destination)
+            .context("Не удалось атомарно сохранить выпуск без перезаписи")?;
+        File::open(destination.parent().unwrap())?.sync_all()?;
+    } else {
+        eprintln!(
+            "veruna-pack: выпуск {} для коммита {} уже собран и проверен",
+            plan.version.as_ref().unwrap(),
+            plan.source_commit
+        );
+    }
+    git::annotate(
+        project,
+        plan.tag.as_ref().unwrap(),
+        &plan.source_commit,
+        &plan.changelog,
+    )
+    .context("Готовый выпуск сохранён. Повторите build, чтобы завершить локальный тег")
 }
 
 fn shell_path(path: &Path) -> String {
@@ -533,7 +592,60 @@ mod tests {
     }
 
     #[test]
-    fn grouped_profiles_plan_build_and_reuse_their_own_directories() -> Result<()> {
+    fn parallel_profiles_with_different_plans_publish_only_the_first_version() -> Result<()> {
+        let f = Fixture::new("0.2.4", false);
+        f.base("v0.2.4");
+        let client_dir = f.root.join("vpn-manager");
+        fs::create_dir(&client_dir)?;
+        let mut config = f.project().config;
+        config.slug = "client".into();
+        config.exclude.clear();
+        fs::write(client_dir.join("release.toml"), toml::to_string(&config)?)?;
+        f.commit("fix: shared fix");
+        fs::write(client_dir.join("feature"), "client feature")?;
+        f.git(&["add", "vpn-manager"]);
+        f.git(&["commit", "-m", "feat: client feature"]);
+
+        let server = f.project();
+        let client = Project::discover(&client_dir, Selection::default())?;
+        let result = execute(
+            &server,
+            |project, plan, output, cache, key| {
+                assert_eq!(plan.tag.as_deref(), Some("v0.2.5"));
+                execute(
+                    &client,
+                    |project, plan, output, client_cache, key| {
+                        assert_ne!(client_cache, cache);
+                        assert_eq!(plan.tag.as_deref(), Some("v0.3.0"));
+                        fake_build(project, plan, output, client_cache, key)
+                    },
+                    verify_transaction,
+                )?;
+                fake_build(project, plan, output, cache, key)
+            },
+            verify_transaction,
+        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("Повторите build"));
+        assert!(!server.root.join("releases/sample-0.2.5").exists());
+        assert!(git::tag_object(&f.root, "v0.2.5")?.is_none());
+        let tag = f.git(&["rev-parse", "v0.3.0"]);
+        execute(&server, fake_build, verify_transaction)?;
+        for project in [&server, &client] {
+            let plan = plan::calculate(project)?;
+            verify_transaction(
+                project,
+                &plan,
+                &f.root.join(plan.release_dir.as_ref().unwrap()),
+            )?;
+        }
+        assert_eq!(f.git(&["rev-parse", "v0.3.0"]), tag);
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_profiles_build_concurrently_and_reuse_their_own_directories() -> Result<()> {
+        use std::{sync::mpsc, thread, time::Duration};
+
         let f = Fixture::seeded(false);
         let mut config = f.project().config;
         config.release_group = Some("batch".into());
@@ -565,8 +677,51 @@ mod tests {
                     .contains(&path.join("release.json").display().to_string())
             );
             assert!(!f.root.join(path).exists());
-            execute(project, fake_build, verify_transaction)?;
         }
+        let worktree = f.temp.path().join("worktree");
+        f.git(&["worktree", "add", "--detach", worktree.to_str().unwrap()]);
+        let mut duplicate = Project::load(&worktree.join("release.toml"), Selection::default())?;
+        duplicate.select_platform("windows")?;
+
+        let (started, first_cache) = mpsc::channel();
+        let (resume, second_started) = mpsc::channel();
+        let timeout = Duration::from_secs(30);
+        thread::scope(|threads| -> Result<()> {
+            let batch = &batch;
+            let first = threads.spawn(move || {
+                execute(
+                    batch,
+                    |project, plan, output, cache, key| {
+                        started.send(cache.to_owned())?;
+                        second_started.recv_timeout(timeout)?;
+                        fake_build(project, plan, output, cache, key)
+                    },
+                    verify_transaction,
+                )
+            });
+            let first_cache = first_cache.recv_timeout(timeout)?;
+            let busy = build(&mut duplicate, false).unwrap_err();
+            assert!(
+                busy.to_string().contains("Для группы batch уже запущен"),
+                "{busy:#}"
+            );
+            execute(
+                &console,
+                |project, plan, output, cache, key| {
+                    assert_ne!(cache, first_cache);
+                    resume.send(())?;
+                    fake_build(project, plan, output, cache, key)
+                },
+                verify_transaction,
+            )?;
+            first.join().unwrap()
+        })?;
+        let tag = f.git(&["rev-parse", "v0.3.0"]);
+        assert_eq!(
+            f.git(&["rev-parse", "v0.3.0^{commit}"]),
+            git::head(&f.root)?
+        );
+        execute(&windows, fake_build, verify_transaction)?;
         let partial = console.root.join(builds[2].1);
         let mut detected =
             Project::discover_profile(&f.root, Selection::default(), Some(&partial))?;
@@ -586,6 +741,7 @@ mod tests {
                 verify_transaction,
             )?;
         }
+        assert_eq!(f.git(&["rev-parse", "v0.3.0"]), tag);
         Ok(())
     }
 
@@ -1015,18 +1171,28 @@ mod tests {
     }
 
     #[test]
-    fn os_lock_prevents_concurrent_builds() {
+    fn running_older_cli_keeps_its_repository_lock() -> Result<()> {
         let f = Fixture::seeded(false);
         let mut p = f.project();
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(git::common_dir(&f.root).unwrap().join("veruna-pack.lock"))
-            .unwrap();
-        lock.try_lock_exclusive().unwrap();
-        assert!(format!("{:#}", build(&mut p, true).unwrap_err()).contains("уже запущен"));
+        let legacy = open_lock(&git::common_dir(&f.root)?.join("veruna-pack.lock"))?;
+        legacy.try_lock()?;
+        assert!(
+            build(&mut p, true)
+                .unwrap_err()
+                .to_string()
+                .contains("предыдущей версии")
+        );
+        legacy.unlock()?;
+        execute(
+            &p,
+            |project, plan, output, cache, key| {
+                assert!(matches!(legacy.try_lock(), Err(TryLockError::WouldBlock)));
+                fake_build(project, plan, output, cache, key)
+            },
+            verify_transaction,
+        )?;
+        legacy.try_lock()?;
+        Ok(())
     }
 
     #[test]

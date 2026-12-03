@@ -36,7 +36,7 @@ ARG APP_DIR
 ARG APP_VERSION
 ARG RELEASE_CONFIG
 ARG OVERRIDE_CONFIG
-RUN --mount=type=cache,id=veruna-pack-tauri-linux-target,target=/src/target,sharing=locked \
+RUN --mount=type=cache,id=veruna-pack-tauri-linux-target,target=/src/target,sharing=private \
     --mount=type=cache,id=veruna-pack-tauri-registry,target=/usr/local/cargo/registry \
     --mount=type=secret,id=tauri_signing_private_key,required=true \
     --mount=type=secret,id=tauri_signing_password,required=true \
@@ -64,9 +64,9 @@ ARG APP_VERSION
 ARG RELEASE_CONFIG
 ARG OVERRIDE_CONFIG
 ARG TARGETARCH
-RUN --mount=type=cache,id=veruna-pack-tauri-windows-target-${TARGETARCH},target=/src/target,sharing=locked \
+RUN --mount=type=cache,id=veruna-pack-tauri-windows-target-${TARGETARCH},target=/src/target,sharing=private \
     --mount=type=cache,id=veruna-pack-tauri-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=veruna-pack-tauri-xwin,target=/xwin,sharing=locked \
+    --mount=type=cache,id=veruna-pack-tauri-xwin,target=/xwin,sharing=private \
     --mount=type=secret,id=tauri_signing_private_key,required=true \
     --mount=type=secret,id=tauri_signing_password,required=true \
     rm -rf /src/target/x86_64-pc-windows-msvc/release/bundle && cd "$APP_DIR" \

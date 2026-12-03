@@ -1,6 +1,6 @@
 [package]
 name = "veruna-pack"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.91"
 description = "Local, signed multi-platform application releases from Conventional Commits"
@@ -14,7 +14,6 @@ clap = { version = "4", features = ["derive"] }
 dialoguer = { version = "0.12", default-features = false }
 ed25519-dalek = { version = "2.2", features = ["pkcs8", "pem"] }
 flate2 = "1"
-fs2 = "0.4"
 goblin = "0.10"
 libc = "0.2"
 minisign = "0.10"

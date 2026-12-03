@@ -216,6 +216,12 @@ pub struct Project {
     pub fingerprint: String,
 }
 
+pub enum ReleaseLayout<'a> {
+    Flat,
+    Prefixed(&'a str),
+    Grouped(&'a str),
+}
+
 pub fn relative(path: &Path) -> Result<()> {
     ensure!(
         !path.as_os_str().is_empty() && !path.is_absolute(),
@@ -504,20 +510,28 @@ impl Project {
         Ok(())
     }
 
+    pub fn release_layout(&self) -> ReleaseLayout<'_> {
+        if let Some(group) = &self.config.release_group {
+            ReleaseLayout::Grouped(group)
+        } else if self.multiple_profiles {
+            ReleaseLayout::Prefixed(&self.config.slug)
+        } else {
+            ReleaseLayout::Flat
+        }
+    }
+
     pub fn release_path(&self, version: &str, platform: Option<&Target>) -> PathBuf {
         let name = match platform {
             Some(target) => target.release_name(version),
             None => version.to_owned(),
         };
         let releases = Path::new("releases");
-        if let Some(group) = &self.config.release_group {
-            return releases.join(group).join(name);
-        }
         let flat = releases.join(&name);
-        if !self.multiple_profiles {
-            return flat;
-        }
-        let scoped = releases.join(format!("{}-{name}", self.config.slug));
+        let scoped = match self.release_layout() {
+            ReleaseLayout::Flat => return flat,
+            ReleaseLayout::Grouped(group) => return releases.join(group).join(name),
+            ReleaseLayout::Prefixed(slug) => releases.join(format!("{slug}-{name}")),
+        };
         if self
             .root
             .join(&scoped)
