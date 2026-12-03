@@ -90,38 +90,31 @@ pub fn complete(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn tag_commit(root: &Path, tag: &str) -> Result<Option<String>> {
-    let reference = format!("refs/tags/{tag}^{{commit}}");
+fn resolve(root: &Path, reference: &str) -> Result<Option<String>> {
     let output = command(root)
-        .args(["rev-parse", "--verify", "--quiet", &reference])
+        .args(["rev-parse", "--verify", "--quiet", reference])
         .output()?;
-    if output.status.success() {
-        Ok(Some(String::from_utf8(output.stdout)?.trim().into()))
-    } else {
-        let exists = command(root)
-            .args([
-                "show-ref",
-                "--verify",
-                "--quiet",
-                &format!("refs/tags/{tag}"),
-            ])
-            .status()?;
-        ensure!(
-            !exists.success(),
-            "Тег {tag} существует, но не указывает на коммит"
-        );
-        Ok(None)
+    match output.status.code() {
+        Some(0) => Ok(Some(String::from_utf8(output.stdout)?.trim().into())),
+        Some(1) => Ok(None),
+        _ => anyhow::bail!(
+            "git rev-parse {reference}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
     }
 }
 
-pub fn check_tag(root: &Path, tag: &str, commit: &str) -> Result<()> {
-    if let Some(existing) = tag_commit(root, tag)? {
-        ensure!(
-            existing == commit,
-            "Конфликт тега {tag}: {existing}, собранный коммит {commit}. Тег сохранён."
-        );
-    }
-    Ok(())
+pub fn tag_object(root: &Path, tag: &str) -> Result<Option<String>> {
+    resolve(root, &format!("refs/tags/{tag}"))
+}
+
+pub fn tag_commit(root: &Path, tag: &str) -> Result<Option<String>> {
+    let commit = resolve(root, &format!("refs/tags/{tag}^{{commit}}"))?;
+    ensure!(
+        commit.is_some() || tag_object(root, tag)?.is_none(),
+        "Тег {tag} существует, но не указывает на коммит"
+    );
+    Ok(commit)
 }
 
 pub fn clean(project: &Project) -> Result<()> {
@@ -201,26 +194,31 @@ fn validate_snapshot(root: &Path, directory: &Path) -> Result<()> {
 
 pub fn annotate(project: &Project, tag: &str, commit: &str, changelog: &str) -> Result<()> {
     let root = &project.root;
-    check_tag(root, tag, commit)?;
     let reference = format!("refs/tags/{tag}");
-    let existing = command(root)
-        .args(["rev-parse", "--verify", "--quiet", &reference])
-        .output()?;
-    let old = if existing.status.success() {
-        String::from_utf8(existing.stdout)?.trim().to_owned()
+    let old = if let Some(old) = tag_object(root, tag)? {
+        let existing = read(
+            root,
+            &["rev-parse", "--verify", &format!("{old}^{{commit}}")],
+        )
+        .with_context(|| format!("Тег {tag} не указывает на коммит"))?;
+        ensure!(
+            existing == commit,
+            "Конфликт тега {tag}: {existing}, собранный коммит {commit}. Тег сохранён."
+        );
+        if read(root, &["cat-file", "-t", &old])? == "tag" {
+            // All profiles share the Git tag. Their release notes may differ due to exclude.
+            if project.multiple_profiles {
+                return Ok(());
+            }
+            let object = String::from_utf8(bytes(root, &["cat-file", "tag", &old])?)?;
+            if object.split_once("\n\n").map(|(_, message)| message) == Some(changelog) {
+                return Ok(());
+            }
+        }
+        old
     } else {
         "0".repeat(commit.len())
     };
-    if !old.bytes().all(|b| b == b'0') && read(root, &["cat-file", "-t", &old])? == "tag" {
-        // All profiles share the Git tag. Their release notes may differ due to exclude.
-        if project.multiple_profiles {
-            return Ok(());
-        }
-        let object = String::from_utf8(bytes(root, &["cat-file", "tag", &old])?)?;
-        if object.split_once("\n\n").map(|(_, message)| message) == Some(changelog) {
-            return Ok(());
-        }
-    }
     let ident = read(root, &["var", "GIT_COMMITTER_IDENT"])?;
     let object = format!("object {commit}\ntype commit\ntag {tag}\ntagger {ident}\n\n{changelog}");
     let mut child = command(root)

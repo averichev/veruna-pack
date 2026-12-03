@@ -3,7 +3,7 @@ use crate::{
     config::{Project, stable_version},
     git,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -102,6 +102,28 @@ const GROUPS: [&str; 6] = [
     "Откаты",
 ];
 
+fn next_version(root: &Path, base: &Version, impact: u8) -> Result<(Version, String)> {
+    let mut version = base.clone();
+    loop {
+        let bump = if impact == 3 && base.major >= 1 {
+            version.major = version.major.checked_add(1).context("SemVer overflow")?;
+            version.minor = 0;
+            version.patch = 0;
+            "major"
+        } else if impact >= 2 {
+            version.minor = version.minor.checked_add(1).context("SemVer overflow")?;
+            version.patch = 0;
+            "minor"
+        } else {
+            version.patch = version.patch.checked_add(1).context("SemVer overflow")?;
+            "patch"
+        };
+        if git::tag_object(root, &format!("v{version}"))?.is_none() {
+            return Ok((version, bump.into()));
+        }
+    }
+}
+
 pub fn calculate(project: &Project) -> Result<Plan> {
     git::complete(&project.root)?;
     let sha = git::head(&project.root)?;
@@ -114,7 +136,8 @@ pub fn calculate(project: &Project) -> Result<Plan> {
             stable.push((
                 version,
                 tag.to_owned(),
-                git::tag_commit(&project.root, tag)?.unwrap(),
+                git::tag_commit(&project.root, tag)?
+                    .with_context(|| format!("Тег {tag} исчез во время расчёта версии"))?,
             ));
         }
     }
@@ -131,7 +154,7 @@ pub fn calculate(project: &Project) -> Result<Plan> {
     }
     let base = previous.map(|(v, _, _)| v).unwrap_or(&project.base_version);
     let range = previous
-        .map(|(_, tag, _)| format!("{tag}..{sha}"))
+        .map(|(_, _, commit)| format!("{commit}..{sha}"))
         .unwrap_or_else(|| sha.clone());
     let log = git::bytes(
         &project.root,
@@ -181,42 +204,15 @@ pub fn calculate(project: &Project) -> Result<Plan> {
         impact = impact.max(change.impact);
         groups.entry(change.group).or_default().push(change.text);
     }
-    let mut bump = None;
-    let version = if let Some((version, _, _)) = at_head {
-        Some(version.clone())
+    let (version, bump) = if let Some((version, _, _)) = at_head {
+        (Some(version.clone()), None)
     } else if impact == 0 {
-        None
+        (None, None)
     } else {
-        let mut version = base.clone();
-        let operation = if impact == 3 && version.major >= 1 {
-            version.major = version
-                .major
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("SemVer overflow"))?;
-            version.minor = 0;
-            version.patch = 0;
-            "major"
-        } else if impact >= 2 {
-            version.minor = version
-                .minor
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("SemVer overflow"))?;
-            version.patch = 0;
-            "minor"
-        } else {
-            version.patch = version
-                .patch
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("SemVer overflow"))?;
-            "patch"
-        };
-        bump = Some(operation.into());
-        Some(version)
+        let (version, bump) = next_version(&project.root, base, impact)?;
+        (Some(version), Some(bump))
     };
     let tag = version.as_ref().map(|v| format!("v{v}"));
-    if let Some(tag) = &tag {
-        git::check_tag(&project.root, tag, &sha)?;
-    }
     let mut changelog = String::new();
     if let Some(version) = &version {
         changelog = format!("# Версия {version}\n");
@@ -393,15 +389,54 @@ mod tests {
         f.base("v0.10.0");
         f.commit("fix: repair");
         let plan = calculate(&f.project()).unwrap();
-        assert_eq!(plan.version.unwrap().to_string(), "0.10.1");
+        assert_eq!(plan.tag.as_deref(), Some("v0.10.1"));
         f.git(&["checkout", "--orphan", "unrelated"]);
         f.commit("feat: unrelated");
         f.base("v9.0.0");
         f.git(&["checkout", "main"]);
-        assert_eq!(
-            calculate(&f.project()).unwrap().previous_tag.as_deref(),
-            Some("v0.10.0")
-        );
+        assert_eq!(calculate(&f.project()).unwrap(), plan);
+    }
+
+    #[test]
+    fn occupied_versions_are_skipped_with_the_same_semver_bump() -> Result<()> {
+        for (base, change, reserved, expected, bump) in [
+            (
+                "1.2.3",
+                "fix: patch",
+                ["v1.2.4", "v1.2.5", "v1.2.7"],
+                "v1.2.6",
+                "patch",
+            ),
+            (
+                "0.17.8",
+                "fix!: before 1.0",
+                ["v0.18.0", "v0.19.0", "v0.21.0"],
+                "v0.20.0",
+                "minor",
+            ),
+            (
+                "1.2.3",
+                "feat!: breaking",
+                ["v2.0.0", "v3.0.0", "v5.0.0"],
+                "v4.0.0",
+                "major",
+            ),
+        ] {
+            let f = crate::test_support::Fixture::new(base, false);
+            f.git(&["checkout", "--orphan", "other"]);
+            f.commit("feat: unrelated");
+            for tag in reserved {
+                f.base(tag);
+            }
+            f.git(&["checkout", "main"]);
+            f.commit(change);
+            let plan = calculate(&f.project())?;
+            assert!(plan.previous_tag.is_none());
+            assert_eq!(plan.tag.as_deref(), Some(expected));
+            assert_eq!(plan.bump.as_deref(), Some(bump));
+            assert!(!plan.changelog.contains("unrelated"));
+        }
+        Ok(())
     }
 
     #[test]

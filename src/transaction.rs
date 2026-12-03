@@ -657,27 +657,65 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_tag_is_reported_and_preserved() {
-        let f = Fixture::seeded(false);
+    fn amended_release_builds_the_next_minor_and_preserves_the_original() -> Result<()> {
+        let f = Fixture::new("0.18.0", false);
+        f.base("v0.18.0");
+        f.commit("feat: original mail search");
         let p = f.project();
-        let sha = f.git(&["rev-parse", "v0.2.4"]);
-        f.git(&["checkout", "--orphan", "other"]);
-        f.commit("chore: another branch");
-        f.base("v0.3.0");
-        let conflict = f.git(&["rev-parse", "v0.3.0"]);
-        f.git(&["checkout", "main"]);
+        execute(&p, fake_build, verify_transaction)?;
+        let original_tag = f.git(&["rev-parse", "v0.19.0"]);
+        let original_sums = f.root.join("releases/0.19.0/SHA256SUMS");
+        let sums = fs::read(&original_sums)?;
+
+        f.git(&["commit", "--amend", "-m", "feat: revised mail search"]);
+        f.commit("feat: server update");
+        let plan = plan::calculate(&p)?;
+        assert_eq!(plan.previous_tag.as_deref(), Some("v0.18.0"));
+        assert_eq!(plan.tag.as_deref(), Some("v0.20.0"));
+        assert_eq!(plan.bump.as_deref(), Some("minor"));
+        assert!(plan.changelog.contains("revised mail search"));
+        assert!(plan.changelog.contains("server update"));
+        assert!(!plan.changelog.contains("original mail search"));
+        assert!(git::tag_object(&f.root, "v0.20.0")?.is_none());
+        assert!(!f.root.join("releases/0.20.0").exists());
+
+        execute(&p, fake_build, verify_transaction)?;
+        assert_eq!(
+            f.git(&["rev-parse", "v0.20.0^{commit}"]),
+            plan.source_commit
+        );
+        assert_eq!(plan::calculate(&p)?.changelog, plan.changelog);
+        execute(
+            &p,
+            |_, _, _, _, _| panic!("repeat must only verify"),
+            verify_transaction,
+        )?;
+        assert_eq!(f.git(&["rev-parse", "v0.19.0"]), original_tag);
+        assert_eq!(fs::read(original_sums)?, sums);
+        Ok(())
+    }
+
+    #[test]
+    fn tag_claimed_during_build_is_preserved_and_the_retry_replans() -> Result<()> {
+        let f = Fixture::seeded(false);
+        let other = git::head(&f.root)?;
+        f.git(&["commit", "--amend", "-m", "chore: revised cache"]);
+        let p = f.project();
         let result = execute(
             &p,
-            |_, _, _, _, _| panic!("conflict must stop before build"),
+            |project, plan, output, cache, material| {
+                fake_build(project, plan, output, cache, material)?;
+                f.git(&["tag", "v0.3.0", &other]);
+                Ok(())
+            },
             verify_transaction,
         );
-        let message = format!("{:#}", result.unwrap_err());
-        assert!(message.contains("Конфликт тега"));
-        assert!(message.contains(&conflict));
-        assert!(message.contains(&git::head(&f.root).unwrap()));
+        assert!(format!("{:#}", result.unwrap_err()).contains("изменились во время сборки"));
         assert!(!f.release().exists());
-        assert_eq!(f.git(&["rev-parse", "v0.3.0"]), conflict);
-        assert_eq!(f.git(&["rev-parse", "v0.2.4"]), sha);
+        assert!(git::annotate(&p, "v0.3.0", &git::head(&f.root)?, "notes").is_err());
+        assert_eq!(f.git(&["rev-parse", "v0.3.0"]), other);
+        assert_eq!(plan::calculate(&p)?.tag.as_deref(), Some("v0.4.0"));
+        Ok(())
     }
 
     #[test]
