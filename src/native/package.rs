@@ -218,9 +218,26 @@ pub(super) fn verify(
     }
 }
 
+pub(super) fn require_certificate(bytes: &[u8], name: &str) -> Result<()> {
+    let pe = goblin::pe::PE::parse(bytes)?;
+    ensure!(
+        pe.certificates.iter().any(|c| !c.certificate.is_empty()
+            && c.certificate_type
+                == goblin::pe::certificate_table::AttributeCertificateType::PkcsSignedData),
+        "Не найдена запрошенная подпись Authenticode {name}"
+    );
+    Ok(())
+}
+
+pub(super) fn check_windows_signatures(package: &Path, setup: &Path) -> Result<()> {
+    let updater = Package::open(package)?.read("lib/app/Squirrel.exe", BINARY_LIMIT)?;
+    require_certificate(&updater, "Squirrel.exe")?;
+    require_certificate(&read_limited(setup, ARCHIVE_LIMIT)?, "Setup.exe")
+}
+
 fn verify_setup(installer: &Path, path: &Path) -> Result<()> {
     let setup = read_limited(installer, ARCHIVE_LIMIT)?;
-    stage::pe_gui(&setup)?;
+    let pe = stage::pe_gui(&setup)?;
     // Velopack 1.2.161 SetupBundle: two little-endian Int64s precede this marker.
     let marker = Sha256::digest(b"squirrel bundle");
     let pos = setup
@@ -228,15 +245,71 @@ fn verify_setup(installer: &Path, path: &Path) -> Result<()> {
         .position(|slice| slice == &marker[..])
         .context("Нет заголовка Velopack Setup")?;
     ensure!(pos >= 16, "Повреждён заголовок Setup");
-    let offset = u64::from_le_bytes(setup[pos - 16..pos - 8].try_into()?) as usize;
-    let length = u64::from_le_bytes(setup[pos - 8..pos].try_into()?) as usize;
+    let offset = usize::try_from(u64::from_le_bytes(setup[pos - 16..pos - 8].try_into()?))?;
+    let length = usize::try_from(u64::from_le_bytes(setup[pos - 8..pos].try_into()?))?;
+    let end = offset
+        .checked_add(length)
+        .context("Переполнение размера Windows Setup")?;
     let (size, hash) = artifacts::digest(path)?;
     ensure!(
         offset >= pos + marker.len()
-            && offset.checked_add(length) == Some(setup.len())
+            && end <= setup.len()
             && length as u64 == size
-            && format!("{:x}", Sha256::digest(&setup[offset..])) == hash,
+            && format!("{:x}", Sha256::digest(&setup[offset..end])) == hash,
         "В Windows Setup отсутствует ожидаемый полный пакет"
+    );
+    let Some(table) = pe
+        .header
+        .optional_header
+        .unwrap()
+        .data_directories
+        .get_certificate_table()
+        .copied()
+    else {
+        ensure!(end == setup.len(), "Лишние данные в Windows Setup");
+        return Ok(());
+    };
+    // IMAGE_DIRECTORY_ENTRY_SECURITY uses a file offset, not an RVA.
+    let mut at = end.next_multiple_of(8);
+    ensure!(
+        table.virtual_address as usize == at
+            && table.size > 0
+            && at.checked_add(table.size as usize) == Some(setup.len())
+            && setup[end..at].iter().all(|&b| b == 0),
+        "Неверные границы таблицы сертификатов Windows Setup"
+    );
+    for cert in &pe.certificates {
+        use goblin::pe::certificate_table::{
+            AttributeCertificateRevision, AttributeCertificateType,
+        };
+        use pkcs8::der::{Reader, SliceReader, Tag, Tagged, asn1::AnyRef};
+        ensure!(
+            cert.revision == AttributeCertificateRevision::Revision2_0
+                && cert.certificate_type == AttributeCertificateType::PkcsSignedData,
+            "Ожидается WIN_CERTIFICATE PKCS#7"
+        );
+        // Check ContentInfo and padding here. Trust is checked by SignTool on Windows.
+        let mut reader = SliceReader::new(cert.certificate)?;
+        let info: AnyRef = reader.decode()?;
+        ensure!(
+            info.tag() == Tag::Sequence
+                && info
+                    .value()
+                    .starts_with(b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02\xa0"),
+            "Неверный PKCS#7 SignedData"
+        );
+        let data_end = at + 8 + usize::try_from(reader.position())?;
+        at += (cert.length as usize).next_multiple_of(8);
+        ensure!(
+            at == data_end.next_multiple_of(8)
+                && at <= setup.len()
+                && setup[data_end..at].iter().all(|&b| b == 0),
+            "Лишние данные в WIN_CERTIFICATE"
+        );
+    }
+    ensure!(
+        at == setup.len(),
+        "Повреждённая таблица сертификатов Windows Setup"
     );
     Ok(())
 }

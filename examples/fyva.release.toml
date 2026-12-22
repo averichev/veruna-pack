@@ -1,5 +1,5 @@
-# Тестовый профиль. В клиенте пока нет обработки событий Velopack.
-# Не устанавливать и не публиковать эти сборки.
+# Локальный тестовый профиль. При --stage Фыва подключает SDK Velopack.
+# Для стенда зафиксируйте native.delivery и release/updates.toml до сборки.
 slug = "fyva"
 profile = "native-desktop"
 app = "."

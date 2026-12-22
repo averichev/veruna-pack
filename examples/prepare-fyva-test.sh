@@ -2,7 +2,7 @@
 # Test copy only. Never change the supplied checkout or create a tag there.
 set -euo pipefail
 umask 077
-unset FYVA_SIGNING_KEY FYVA_KEY_PASSPHRASE
+unset FYVA_SIGNING_KEY FYVA_KEY_PASSPHRASE RELEASES_TOKEN
 source_repo=${1:?Usage: prepare-fyva-test.sh FYVA_REPO NEW_DIRECTORY [COMMIT]}
 work=${2:?Missing exchange directory}
 commit=${3:-HEAD}

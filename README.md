@@ -4,7 +4,9 @@
 собирает frontend и дистрибутивы выбранных платформ на Mac, подписывает обновления
 и сохраняет комплект с changelog. После проверки ставит локальный аннотированный
 тег на собранный коммит. Для работы подходят и репозитории без `origin`.
-Профили вызывают инструменты сборки напрямую.
+Профили вызывают инструменты сборки напрямую. Ни сборка, ни тег, ни
+`verify` не отправляют выпуск. Для двухплатформенной тестовой сборки Фывы
+есть отдельная [публикация на стенд](#публикация-на-стенд).
 
 ## Установка и обновление
 
@@ -285,9 +287,10 @@ Tauri получает override с версией, включёнными bundle
 
 ## Тестовый профиль native-desktop для Фывы
 
-**Только для локальной проверки. Не устанавливайте и не публикуйте эти сборки.**
-В Фыве ещё предстоит подключить SDK и обработать [события Velopack](https://docs.velopack.io/integrating/hooks)
-до запуска GUI. План и локальный `release.json` содержат `"test_only": true`.
+**По умолчанию сборки остаются локальными.** Фыва уже подключает SDK и обрабатывает
+[события Velopack](https://docs.velopack.io/integrating/hooks) до запуска GUI.
+Без `release/updates.toml` сетевые команды скрыты. План и `release.json` сохраняют
+`"test_only": true` и для локального режима, и для изолированного стенда.
 Все команды сборки ниже выполняются в изолированных копиях. Теги остаются в них.
 
 Профиль подключается явно через [release.toml для Фывы](examples/fyva.release.toml).
@@ -321,11 +324,14 @@ dotnet tool install --tool-path "$HOME/.local/bin" vpk --version 1.2.161
 vpk --help --skip-updates
 
 work="$(mktemp -d)/Fyva exchange"
-"$pack_root/examples/prepare-fyva-test.sh" "$fyva" "$work" 93279321b8d99cbe37b4dc1996b1576600ee110d
+"$pack_root/examples/prepare-fyva-test.sh" "$fyva" "$work" 53770b6c21021429b266a3de8efcd076bafe4862
 cd "$work/Fyva test"
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked --manifest-path desktop/runtime/Cargo.toml
 ```
 
-Если на Apple silicon .NET из Homebrew виден только самому `dotnet`, задайте
+Для первого получения закреплённой библиотеки нужен доступ по SSH к
+`averichev/veruna-desktop-updates`. С заполненным кэшем можно работать с
+`CARGO_NET_OFFLINE=true`. Если на Apple silicon .NET из Homebrew виден только самому `dotnet`, задайте
 `export DOTNET_ROOT_ARM64="$(brew --prefix dotnet)/libexec"` перед вызовом `vpk`.
 VerunaPack читает версию из заголовка `vpk --help --skip-updates` и сам инструменты
 не устанавливает. Упаковка запускается с `--skip-updates --delta None --noPortable`
@@ -378,7 +384,7 @@ veruna-pack verify "$mac_dir" --platform macos
 
 План работает без SDK, `vpk`, приватного ключа и Windows-входа. При отсутствии
 релизного изменения поля `version` и `release_dir` равны `null`, список файлов пуст.
-При сборке [скрипт Фывы](https://github.com/averichev/fyva/blob/93279321b8d99cbe37b4dc1996b1576600ee110d/run.sh)
+При сборке [скрипт Фывы](https://github.com/averichev/fyva/blob/53770b6c21021429b266a3de8efcd076bafe4862/run.sh)
 из снимка `source_commit` получает только `--stage`, версию плана в
 `VERUNA_RELEASE_VERSION`, `VERUNA_TARGET=macos-universal`, абсолютный пустой
 `VERUNA_OUTPUT_DIR` и отдельный `CARGO_TARGET_DIR` в кэше VerunaPack.
@@ -398,8 +404,9 @@ veruna-pack verify "$mac_dir" --platform macos
 файл и ресурсы подписи с `.nupkg` и запускает `codesign --verify --strict`
 для обеих архитектур. Исходный Info.plist сохраняется целиком, включая
 `local.fyva.Fyva` и `LSUIElement`. Подпись приложения внутри пакетов независима
-от подписи метаданных издателем. Сам установщик `.pkg` остаётся без подписи
-Developer ID Installer и нотариального заверения Apple.
+от подписи метаданных издателем. По умолчанию `.pkg` не подписан сертификатом
+Developer ID Installer и не заверен Apple. Настройки подписи и отдельная
+проверка доверия ОС описаны в [сценарии двух версий](docs/fyva-updates-05.md).
 
 ### Передача в Windows и обратно
 
@@ -417,13 +424,16 @@ rustup target add x86_64-pc-windows-msvc
 git clone --branch main "$work\fyva.bundle" "$work\Fyva test"
 if ($LASTEXITCODE -ne 0) { throw 'git clone failed' }
 Set-Location -LiteralPath "$work\Fyva test"
+$env:CARGO_NET_GIT_FETCH_WITH_CLI = 'true'
+cargo fetch --locked --manifest-path desktop/runtime/Cargo.toml
+if ($LASTEXITCODE) { throw 'cargo fetch failed' }
 powershell.exe -NoProfile -File "$work\fyva-windows-stage.ps1" -Plan "$work\plan.json" -Output "$work\windows stage"
 if ($LASTEXITCODE -ne 0) { throw 'Windows stage failed' }
 ```
 
 Скрипт проверяет план, чистоту копии и совпадение HEAD. Затем вызывает
 `.\start-windows.cmd --stage` с той же версией, `VERUNA_TARGET=windows-x86_64`
-и пустым `VERUNA_OUTPUT_DIR` в `payload`. [Build.ps1](https://github.com/averichev/fyva/blob/93279321b8d99cbe37b4dc1996b1576600ee110d/desktop/windows/Build.ps1)
+и пустым `VERUNA_OUTPUT_DIR` в `payload`. [Build.ps1](https://github.com/averichev/fyva/blob/53770b6c21021429b266a3de8efcd076bafe4862/desktop/windows/Build.ps1)
 проверяет PE, ресурсы версии и вывод `--version` на Windows.
 Верните в `$work/windows stage` на Mac ровно два файла, сохранив структуру
 `stage.json` и `payload/fyva.exe`. Сопроводительный JSON содержит
@@ -453,7 +463,7 @@ ls -1 "$release_dir"
 `vpk`, приватного ключа, папки Windows и сети. Для проверки Mac нужны штатные
 `pkgutil` и `codesign`.
 
-### Файлы и будущий контракт Releases
+### Файлы и контракт Releases
 
 Для версии `0.2.1` [правила имён Velopack](https://github.com/velopack/velopack/blob/1.2.161/src/vpk/Velopack.Core/DefaultName.cs)
 и профиль дают следующие файлы.
@@ -472,7 +482,7 @@ ls -1 "$release_dir"
 `releases/0.2.1-windows-x86_64`, девять в `releases/0.2.1`.
 Временный `releases.<channel>.json` служит для сверки одного `Full` с байтами
 пакета при упаковке. Локальный `release.json` описывает весь комплект.
-Публичный `manifest.json` в будущем сформирует Releases.
+Публичный `manifest.json` формирует Releases.
 
 Каждый `*-update.json` содержит только поле `jws` с Compact JWS. Заголовок
 содержит `alg=EdDSA`, `typ=veruna-native-update+jws` и `kid` по RFC 7638.
@@ -484,13 +494,56 @@ ls -1 "$release_dir"
 содержит тестовый JWK, заголовок, ожидаемое содержимое и подписанный JSON.
 Хеши в этом примере соответствуют строкам `test package` и `test installer` без перевода строки.
 
-При будущей [публикации](https://github.com/averichev/releases/blob/c2928c21b0b09547a5c19579a378cb6af49903b7/src/http/api_publish.rs)
+При [публикации](https://github.com/averichev/releases/blob/c2928c21b0b09547a5c19579a378cb6af49903b7/src/http/api_publish.rs)
 обе платформы передаются одним запросом без роли `updater` и полей `signature`
 и `standalone_signature`. В [публичном манифесте](https://github.com/averichev/releases/blob/c2928c21b0b09547a5c19579a378cb6af49903b7/src/services/manifest.rs)
 архивы не получают `signed_metadata`. Клиент находит пару JSON и nupkg
 одной версии в `latest_by_type.archive[target]`, проверяет подпись, продукт,
 платформу, канал, размер и хеш пакета. Имя для Velopack берётся из подписанного
-`package.file_name`. Этот этап завершается локальной проверкой.
+`package.file_name`.
+
+### Публикация на стенд
+
+[Полный сценарий A → B и результаты проверки](docs/fyva-updates-05.md)
+включают подготовку чистого Releases, сборку, проверку сайта и обеих установок.
+
+В одноразовой копии **до сборки** добавьте в существующую секцию `[native]`
+строку `delivery = "staging"`. В `release/updates.toml` укажите единственную строку
+`origin = "https://<имя-вашего-стенда>"`. Зафиксируйте оба файла и идентичность
+в Git. Адрес входит в отпечаток, план и `release.json`. Для этого режима CLI пишет
+«Только для изолированного стенда». Старые выпуски остаются локальными.
+Отдельно задайте в доверенном окружении оператора `VERUNA_STAGING_ORIGIN`
+по известному адресу стенда. Проверяется совпадение HTTPS, имени и порта.
+Запрещены логин, пароль, путь кроме корня, запрос, фрагмент, демонстрационный
+и публичный адреса. Клиент публикации не следует перенаправлениям.
+
+В чистой копии на исходном коммите с соответствующими тегами задайте `dir`
+из `release_dir` плана двух платформ. Путь может быть абсолютным.
+
+```bash
+veruna-pack verify "$dir" --platform all
+veruna-pack publish "$dir" --dry-run --json
+# Только на стенде, с RELEASES_TOKEN приложения в окружении этой команды
+veruna-pack publish "$dir" --staging --json
+# Повторить только публичные GET без токена
+veruna-pack publish "$dir" --check-only
+```
+
+Без флагов `publish` показывает предварительный просмотр. Все три режима
+взаимоисключающие и принимают `--config`. Для стенда профиль должен совпадать
+со встроенным `release.toml`. После полной проверки приватной копии девяти
+файлов предпросмотр показывает `release`, имена частей и файлов, `origin`,
+`version`, `can_publish` и `reason`. Сеть, токен и закрытый ключ ему не нужны.
+У локального выпуска или при отсутствии доверенного адреса `can_publish=false`.
+Неполный комплект, другой коммит и повреждённые подписи приводят к ошибке.
+
+Только `--staging` читает `RELEASES_TOKEN`. Один POST передаёт JSON с текстом
+проверенного `CHANGELOG.md` в `notes` и шесть файлов. Квитанция выводится в stdout.
+Сохраняйте её вне каталога выпуска. `201` означает создание, `200` — точный
+повтор с теми же ID и временем. При потере ответа повторите ту же команду с
+теми же байтами и описанием без пересборки. При `409` остановитесь.
+После принятого POST проверяются публичный манифест и байты всех шести файлов.
+При ошибке чтения сохраните квитанцию и повторите `--check-only`.
 
 ### Воспроизводимая проверка с настоящим vpk
 
@@ -500,7 +553,7 @@ ls -1 "$release_dir"
 ```bash
 cd "$pack_root"
 cargo test --locked --test native -- --ignored
-./scripts/check-fyva-velopack.sh "$fyva" 93279321b8d99cbe37b4dc1996b1576600ee110d
+./scripts/check-fyva-velopack.sh "$fyva" 53770b6c21021429b266a3de8efcd076bafe4862
 ```
 
 Первый прогон использует настоящий `vpk` для небольшого приложения Mac и

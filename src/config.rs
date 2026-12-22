@@ -221,6 +221,7 @@ pub struct Project {
     pub identity: Value,
     pub base_version: Version,
     pub fingerprint: String,
+    pub origin: Option<String>,
 }
 
 pub enum ReleaseLayout<'a> {
@@ -251,7 +252,10 @@ fn token(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 fn env_name(value: &str) -> bool {
-    token(value) && !value.starts_with(|c: char| c.is_ascii_digit()) && !value.contains('-')
+    token(value)
+        && !value.starts_with(|c: char| c.is_ascii_digit())
+        && !value.contains('-')
+        && !value.eq_ignore_ascii_case("RELEASES_TOKEN")
 }
 fn toolchain(value: &str) -> bool {
     !value.is_empty()
@@ -742,6 +746,23 @@ impl Project {
             hash.update(bytes.as_deref().unwrap());
         }
         hash.update(serde_json::to_vec(&identity)?);
+        let origin = if config.native.as_ref().and_then(|n| n.delivery).is_some() {
+            let app = root.join(&config.app);
+            ensure!(
+                fs::read(app.join("release.toml"))? == bytes.as_deref().unwrap(),
+                "Профиль стенда должен совпадать с release.toml приложения"
+            );
+            let updates = fs::read(app.join("release/updates.toml"))?;
+            hash.update(b"\0veruna-pack:staging:v1\0");
+            hash.update(&updates);
+            hash.update(b"\0");
+            hash.update(fs::read(
+                root.join(config.signing.identity.as_ref().unwrap()),
+            )?);
+            Some(crate::staging::read_origin(&updates)?)
+        } else {
+            None
+        };
         let fingerprint = format!("{:x}", hash.finalize());
         let project = Self {
             root,
@@ -754,6 +775,7 @@ impl Project {
             identity,
             base_version,
             fingerprint,
+            origin,
         };
         if project.config.native.is_some() {
             crate::signing::jwk(&project)?;

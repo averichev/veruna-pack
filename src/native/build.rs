@@ -7,9 +7,23 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::{fs, path::Path};
+use std::{env, fs, path::Path};
 
 const VPK_VERSION: &str = "1.2.161";
+
+fn option(name: &str) -> Result<Option<String>> {
+    let Some(value) = env::var_os(name) else {
+        return Ok(None);
+    };
+    let value = value
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("{name}: ожидается UTF-8"))?;
+    ensure!(
+        !value.trim().is_empty() && !value.starts_with('-') && !value.chars().any(char::is_control),
+        "Некорректное значение {name}"
+    );
+    Ok(Some(value))
+}
 
 fn preflight(project: &Project) -> Result<()> {
     // vpk 1.2.161 has no --version switch. The help banner contains the CLI version.
@@ -37,7 +51,7 @@ pub fn build(
     cache: &Path,
     windows_stage: Option<&Path>,
 ) -> Result<()> {
-    eprintln!("veruna-pack: тестовый комплект native-desktop. Не устанавливать и не публиковать.");
+    eprintln!("veruna-pack: {}", plan.warning());
     let version = plan.version.as_ref().unwrap().to_string();
     let work = output.parent().unwrap();
     let windows = if project.targets().iter().any(|t| t.os == "windows") {
@@ -69,14 +83,55 @@ pub fn build(
         fs::create_dir(&dir)?;
         let channel = native.channel(target);
         let mut cmd = process::command(project, "vpk", work);
+        let mut signed_windows = false;
+        let mut signed_pkg = false;
+        let mut notarized = false;
         let (exe, signer) = if target.os == "windows" {
             cmd.args(["[win]", "pack", "--runtime", "win-x64"]);
-            (&native.windows.as_ref().unwrap().main_exe, None)
+            let exe = &native.windows.as_ref().unwrap().main_exe;
+            if let Some(tool) = option("VERUNA_WINDOWS_SIGNER")? {
+                ensure!(
+                    Path::new(&tool).is_absolute()
+                        && tool
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c)),
+                    "Укажите абсолютный путь к локальному скрипту подписи без пробелов и параметров"
+                );
+                artifacts::regular(Path::new(&tool))?;
+                package::require_certificate(&fs::read(input.join(exe))?, exe)?;
+                // The application is already signed before stage.json is written.
+                cmd.args([
+                    "--signTemplate",
+                    &format!("{tool} {{{{file}}}}"),
+                    "--signParallel",
+                    "1",
+                    "--signExclude",
+                    &format!(r"(?i)(^|[\\/]){}$", regex::escape(exe)),
+                ]);
+                signed_windows = true;
+            }
+            (exe, None)
         } else {
             let mac = native.macos.as_ref().unwrap();
             let identity = stage::signing_identity(project, &input)?;
+            cmd.arg("pack");
+            if let Some(installer) = option("VERUNA_MACOS_INSTALLER_IDENTITY")? {
+                ensure!(
+                    identity != "-",
+                    "Для подписанного pkg нужна постоянная подпись приложения"
+                );
+                cmd.args(["--signInstallIdentity", &installer]);
+                signed_pkg = true;
+            }
+            if let Some(profile) = option("VERUNA_MACOS_NOTARY_PROFILE")? {
+                ensure!(
+                    signed_pkg,
+                    "Для нотариализации укажите VERUNA_MACOS_INSTALLER_IDENTITY"
+                );
+                cmd.args(["--notaryProfile", &profile]);
+                notarized = true;
+            }
             cmd.args([
-                "pack",
                 "--bundleId",
                 &mac.bundle_id,
                 "--packTitle",
@@ -115,6 +170,26 @@ pub fn build(
         process::run(&mut cmd, &format!("vpk pack ({channel})"))?;
         let names = native.names(project, &version, target);
         check_index(native, target, &version, &dir, &names)?;
+        let installer = dir.join(&names.installer);
+        if signed_pkg {
+            process::run(
+                process::command(project, "pkgutil", work)
+                    .arg("--check-signature")
+                    .arg(&installer),
+                "подпись pkg",
+            )?;
+        }
+        if notarized {
+            process::run(
+                process::command(project, "xcrun", work)
+                    .args(["stapler", "validate"])
+                    .arg(&installer),
+                "билет нотариализации pkg",
+            )?;
+        }
+        if signed_windows {
+            package::check_windows_signatures(&dir.join(&names.package), &installer)?;
+        }
         package::check_input(
             project,
             &dir.join(&names.package),

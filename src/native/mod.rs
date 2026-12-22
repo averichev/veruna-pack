@@ -19,9 +19,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Delivery {
+    Staging,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Native {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
     pack_id: String,
     macos: Option<Mac>,
     windows: Option<Windows>,
@@ -147,6 +155,10 @@ impl Native {
             Ok(())
         };
         source(settings)?;
+        if self.delivery.is_some() {
+            source(&config.app.join("release/updates.toml"))?;
+            source(&config.app.join("release.toml"))?;
+        }
         source(&config.app.join("Cargo.toml"))?;
         source(config.signing.identity.as_ref().unwrap())?;
         if let Some(m) = &self.macos {

@@ -1,9 +1,11 @@
 # Test only. Run at the root of the clean Windows x64 checkout from fyva.bundle.
 param(
     [Parameter(Mandatory)][string]$Plan,
-    [Parameter(Mandatory)][string]$Output
+    [Parameter(Mandatory)][string]$Output,
+    [ValidatePattern('^[0-9a-fA-F]{40}$')][string]$SignThumbprint
 )
 $ErrorActionPreference = 'Stop'
+if ($env:RELEASES_TOKEN) { throw 'Use an environment without RELEASES_TOKEN' }
 $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 if ($env:OS -ne 'Windows_NT' -or $arch -ne 'AMD64') {
     throw 'Windows x64 with MSVC is required'
@@ -65,6 +67,17 @@ if ($files.Count -ne 1 -or $files[0].Name -cne 'fyva.exe' -or $files[0].PSIsCont
     throw 'Expected only payload\fyva.exe'
 }
 $exe = $files[0]
+if ($SignThumbprint) {
+    & signtool.exe sign /fd SHA256 /sha1 $SignThumbprint $exe.FullName
+    if ($LASTEXITCODE) { throw 'Signing failed' }
+    & signtool.exe verify /pa /all $exe.FullName
+    if ($LASTEXITCODE) { throw 'Authenticode verification failed' }
+    $exe.Refresh()
+}
+if ($data.delivery -ceq 'staging') {
+    & python tests/updates/native_startup.py $exe.FullName $version
+    if ($LASTEXITCODE) { throw 'Version or Velopack event failed' }
+}
 $stage = [ordered]@{
     source_commit = $data.source_commit
     version = $version

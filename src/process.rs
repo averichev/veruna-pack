@@ -9,6 +9,7 @@ pub fn command(project: &Project, program: impl AsRef<std::ffi::OsStr>, cwd: &Pa
     let mut cmd = Command::new(program);
     cmd.current_dir(cwd).stdin(Stdio::null());
     for name in [
+        "RELEASES_TOKEN",
         "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",
         "CARGO_BUILD_TARGET",
@@ -94,4 +95,15 @@ pub fn tool_path(project: &Project, toolchain: &str, tool: &str) -> Result<Strin
         command(project, "rustup", &project.root).args(["which", "--toolchain", toolchain, tool]),
         "определение Rust toolchain",
     )
+}
+
+#[test]
+fn publisher_token_is_explicitly_removed_from_subprocesses() {
+    let f = crate::test_support::Fixture::new("0.1.0", false);
+    let child = command(&f.project(), "vpk", &f.root);
+    assert!(
+        child
+            .get_envs()
+            .any(|(k, v)| k == "RELEASES_TOKEN" && v.is_none())
+    );
 }

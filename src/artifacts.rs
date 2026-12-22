@@ -39,6 +39,10 @@ impl std::ops::Deref for Artifact {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<crate::native::Delivery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub test_only: bool,
     pub schema_version: u8,
@@ -54,7 +58,7 @@ pub struct Manifest {
     pub artifacts: Vec<Artifact>,
 }
 
-fn read_manifest(path: &Path) -> Result<(Manifest, semver::Version)> {
+pub fn read_manifest(path: &Path) -> Result<(Manifest, semver::Version)> {
     regular(path)?;
     let manifest: Manifest = serde_json::from_slice(&fs::read(path)?)
         .with_context(|| format!("Не удалось прочитать метаданные {}", path.display()))?;
@@ -266,6 +270,8 @@ pub fn finish(
         .map(|spec| record(directory, spec))
         .collect::<Result<_>>()?;
     let manifest = Manifest {
+        delivery: plan.delivery,
+        origin: plan.origin.clone(),
         test_only: plan.test_only,
         schema_version: 1,
         application: project.config.slug.clone(),
@@ -402,6 +408,8 @@ pub fn verify_using(
             "previous_tag": plan.previous_tag,
             "tag": plan.tag,
             "config_sha256": project.fingerprint,
+            "delivery": plan.delivery,
+            "origin": plan.origin,
         }),
         serde_json::to_value(&manifest)?,
     );

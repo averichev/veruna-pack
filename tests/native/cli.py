@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -22,13 +23,14 @@ stage = work / "windows stage"
 exe = stage / "payload/fyva.exe"
 key = work / "test.pem"
 password = uuid.uuid4().hex
+token = uuid.uuid4().hex
 private = key.read_text().splitlines()[1]
 git_bin = shutil.which("git")
 env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG") if k in os.environ}
 if identity := os.environ.get("VERUNA_TEST_MACOS_IDENTITY"):
     assert len(identity) == 40 and all(c in "0123456789abcdefABCDEF" for c in identity)
     env["TEST_APP_IDENTITY"] = identity.lower()
-env.update(PATH=str(tools) + os.pathsep + env["PATH"], GIT_CONFIG_GLOBAL="/dev/null",
+env.update(RELEASES_TOKEN=token, PATH=str(tools) + os.pathsep + env["PATH"], GIT_CONFIG_GLOBAL="/dev/null",
            GIT_CONFIG_NOSYSTEM="1", VPK_CHANNEL="wrong", VPK_SKIP_VELOPACK_APP_CHECK="true",
            CARGO_BUILD_TARGET="invalid")
 repo.mkdir()
@@ -49,7 +51,7 @@ def vp(*args, failure=None, mode=""):
     result = subprocess.run([cli, *args], env=dict(env, TEST_FAILURE=mode),
                             cwd=repo, text=True, capture_output=True, timeout=90)
     logs = result.stdout + result.stderr
-    assert password not in logs and private not in logs
+    assert password not in logs and private not in logs and token not in logs
     assert result.returncode == (0 if failure is None else 1), (args, mode, logs)
     if failure is not None:
         assert failure in logs, (args, mode, logs)
@@ -114,6 +116,7 @@ def tamper(directory, original, changes):
         f"{digest((directory / name).read_bytes())}  {name}\n"
         for name in sorted(original) if name != "SHA256SUMS"))
     vp("verify", directory, failure="JWS")
+    vp("publish", directory, "--staging", failure="JWS")
     for name in [*changes, "release.json", "SHA256SUMS"]:
         (directory / name).write_bytes(original[name])
 
@@ -143,7 +146,7 @@ assert not git("status", "--porcelain") and not git("tag") and not (repo / "rele
 assert len(plan("windows")["files"]) == len(plan("macos")["files"]) == 6
 
 (tools / "git").write_text("""#!/bin/sh
-test -z "$TEST_KEY$TEST_PASSWORD$VPK_CHANNEL" || exit 89
+test -z "$TEST_KEY$TEST_PASSWORD$VPK_CHANNEL$RELEASES_TOKEN" || exit 89
 exec /usr/bin/git "$@"
 """)
 (tools / "git").chmod(0o755)
@@ -198,6 +201,8 @@ for mode, error in [
     ("path", "индексе"), ("case", "индексе"), ("id", "индексе"), ("channel", "индексе"),
     ("version", "индексе"), ("replace", "vpk изменил"), ("nuspec", "nuspec"),
     ("traversal", "путь ZIP"), ("setup", "Windows Setup"),
+    ("trailing", "Windows Setup"), ("bad-padding", "WIN_CERTIFICATE"),
+    ("bad-range", "Windows Setup"), ("bad-table", "Windows Setup"),
     ("duplicate-name", "Повтор имён"), ("duplicate-case", "путь ZIP"),
 ]:
     build("windows", failure=error, mode=mode)
@@ -210,6 +215,14 @@ assert not git("tag") and not list((repo / "releases").glob("0.*"))
 build()
 first = check(p)
 directory = repo / p["release_dir"]
+preview = json.loads(vp("publish", directory, "--dry-run", "--json"))
+assert preview["origin"] is None and not preview["can_publish"] and preview["reason"]
+assert preview == json.loads(vp("--config", "release.toml", "publish", directory, "--json"))
+vp("publish", directory, "--staging", failure="Локальная сборка")
+for field, value in [("delivery", "staging"), ("origin", "https://stage.internal"), ("test_only", False)]:
+    (directory / "release.json").write_text(json.dumps({**json.loads(first["release.json"]), field: value}))
+    vp("publish", directory, "--staging", failure=field)
+(directory / "release.json").write_bytes(first["release.json"])
 for name in ("Fyva-0.2.1-win-x64-full.nupkg", "Fyva-osx-universal-Setup.pkg"):
     tamper(directory, first, {name: first[name] + b"!"})
 a, b = [name for name in first if name.endswith("-update.json")]
@@ -217,24 +230,70 @@ tamper(directory, first, {a: first[b], b: first[a]})
 assert check(p) == first
 
 (repo / "Cargo.toml").write_text((repo / "Cargo.toml").read_text() + "# patch\n")
+listener = socket.socket()
+listener.bind(("127.0.0.1", 0))
+listener.listen()
+origin = "https://127.0.0.1:" + str(listener.getsockname()[1])
+env["VERUNA_STAGING_ORIGIN"] = origin + "/"
+(repo / "release.toml").write_text(config.replace("[native]", "[native]\ndelivery='staging'"))
+updates = repo / "release/updates.toml"
+updates.parent.mkdir()
+updates.write_text(f"origin='{origin}'\n")
+git("add", "release/updates.toml")
 commit("fix: second release")
 second = plan()
+assert second["delivery"] == "staging" and second["test_only"] and second["origin"] == origin
+vp("publish", directory, "--staging", failure="Лишний файл")
 assert second["version"] == "0.2.2" and second["previous_tag"] == "v0.2.1"
 shutil.rmtree(stage)
 mac = plan("macos")
 build("macos")
 check(mac)
+vp("publish", repo / mac["release_dir"], "--staging", failure="Отсутствуют файлы")
 exe.parent.mkdir(parents=True)
 prepare(second)
-build()
+build(mode="certificate")
 saved = check(second)
+directory2 = repo / second["release_dir"]
+manifest = json.loads(saved["release.json"])
+assert manifest["delivery"] == "staging" and manifest["origin"] == origin
+preview = json.loads(vp("publish", directory2, "--json"))
+assert preview["can_publish"] and preview["origin"] == origin
+assert preview["release"]["notes"] == saved["CHANGELOG.md"].decode()
+assert [p["name"] for p in preview["parts"]] == [
+    "mac_installer", "mac_package", "mac_update", "win_installer", "win_package", "win_update"]
+for part, item, source in zip(preview["parts"], preview["release"]["artifacts"], manifest["artifacts"], strict=True):
+    assert part["filename"] == source["name"]
+    assert item == dict(file=part["name"], distribution_role=source["roles"][0],
+                        file_type=source["name"].rsplit(".", 1)[1], target=source["update_targets"][0],
+                        sha256=source["sha256"], size_bytes=source["size_bytes"])
+tamper(directory2, saved, {"fyva-0.2.2-windows-x86_64-update.json": first[b]})
+for field, value in [("origin", "https://other.invalid"), ("source_commit", p["source_commit"]), ("delivery", None)]:
+    (directory2 / "release.json").write_text(json.dumps({**manifest, field: value}))
+    vp("publish", directory2, "--staging", failure=field)
+(directory2 / "release.json").write_bytes(saved["release.json"])
+updates.write_text("origin='https://other.invalid'\n")
+vp("publish", directory2, "--staging", failure="снимка Git")
+updates.write_text(f"origin='{origin}'\n")
+env["VERUNA_STAGING_ORIGIN"] = "https://other.invalid"
+vp("publish", directory2, "--staging", failure="не совпадает")
+env["VERUNA_STAGING_ORIGIN"] = origin
 versions = (repo / ".git/veruna-pack-cache/native-desktop/versions").read_text().splitlines()
 assert versions[-3:] == ["0.2.1", "0.2.2", "0.2.2"]
 assert {f.name: f.read_bytes() for f in directory.iterdir()} == first
 
 # Recovery after the directory move, before the tag. No key, input, or vpk remains.
 del env["TEST_KEY"], env["TEST_PASSWORD"]
+del env["RELEASES_TOKEN"]
 key.unlink()
+assert json.loads(vp("publish", directory2, "--dry-run", "--json")) == preview
+vp("publish", directory2, "--staging", failure="RELEASES_TOKEN")
+listener.settimeout(0.1)
+try:
+    listener.accept()
+    raise AssertionError("Unexpected network access")
+except TimeoutError:
+    listener.close()
 shutil.rmtree(stage)
 shutil.rmtree(tools)
 env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -246,4 +305,4 @@ assert check(second) == saved
 for file in (repo / "releases").rglob("*"):
     if file.is_file():
         blob = file.read_bytes()
-        assert password.encode() not in blob and private.encode() not in blob, file
+        assert all(secret.encode() not in blob for secret in (password, private, token)), file

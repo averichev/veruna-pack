@@ -17,7 +17,7 @@ env = os.environ
 args = sys.argv[1:]
 mode = env.get("TEST_FAILURE")
 identity = env.get("TEST_APP_IDENTITY", "-")
-assert not {"TEST_KEY", "TEST_PASSWORD", "CARGO_BUILD_TARGET"} & env.keys()
+assert not {"TEST_KEY", "TEST_PASSWORD", "CARGO_BUILD_TARGET", "RELEASES_TOKEN"} & env.keys()
 assert not any(k.upper().startswith("VPK_") for k in env)
 assert not any("PRIVATE KEY" in a for a in sys.argv)
 
@@ -131,8 +131,21 @@ def pack():
     data = package.read_bytes()
     if windows:
         marker = sha256(b"squirrel bundle").digest()
-        installer.write_bytes(exe + struct.pack("<QQ", len(exe) + 48, len(data)) + marker +
-                              (data[:-1] if mode == "setup" else data))
+        setup = bytearray(exe + struct.pack("<QQ", len(exe) + 48, len(data)) + marker +
+                          (data[:-1] if mode == "setup" else data))
+        if mode in ("certificate", "bad-padding", "bad-range", "bad-table"):
+            # Structural ContentInfo fixture only, no Authenticode trust claim.
+            if mode == "bad-range":
+                setup[-1] ^= 1
+            setup.extend(bytes(-len(setup) % 8))
+            cert = bytes.fromhex("300f06092a864886f70d010702a0023000")
+            struct.pack_into("<II", setup, 0x98 + 144, len(setup), 31 if mode == "bad-table" else 32)
+            setup.extend(struct.pack("<IHH", 32, 0x200, 2) + cert + bytes(7))
+            if mode == "bad-padding":
+                setup[-1] = 1
+        if mode == "trailing":
+            setup.extend(b"extra")
+        installer.write_bytes(setup)
     full = dict(PackageId="Fyva", Version=version, Type="Full", FileName=package.name,
                 Size=len(data), SHA256=sha256(data).hexdigest().upper())
     assets = [full]

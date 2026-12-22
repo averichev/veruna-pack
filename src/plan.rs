@@ -15,6 +15,10 @@ use std::{
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Plan {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<crate::native::Delivery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub test_only: bool,
     pub source_commit: String,
@@ -129,6 +133,9 @@ fn next_version(root: &Path, base: &Version, impact: u8) -> Result<(Version, Str
 pub fn calculate(project: &Project) -> Result<Plan> {
     git::complete(&project.root)?;
     let sha = git::head(&project.root)?;
+    if project.origin.is_some() {
+        crate::staging::check_sources(project, &sha)?;
+    }
     let tags = git::read(&project.root, &["tag", "--color=never", "--merged", &sha])?;
     let mut stable = Vec::new();
     for tag in tags.lines() {
@@ -238,6 +245,8 @@ pub fn calculate(project: &Project) -> Result<Plan> {
         }
     }
     let mut plan = Plan {
+        delivery: project.config.native.as_ref().and_then(|n| n.delivery),
+        origin: project.origin.clone(),
         test_only: project.config.native.is_some(),
         source_commit: sha,
         previous_tag: previous.map(|(_, t, _)| t.clone()),
@@ -254,6 +263,14 @@ pub fn calculate(project: &Project) -> Result<Plan> {
 }
 
 impl Plan {
+    pub fn warning(&self) -> &'static str {
+        if self.delivery.is_some() {
+            "Только для изолированного стенда"
+        } else {
+            "Тестовый комплект native-desktop. Не устанавливать и не публиковать."
+        }
+    }
+
     pub fn set_targets(&mut self, project: &Project) {
         self.platforms = project
             .targets()
@@ -274,8 +291,11 @@ impl Plan {
             self.previous_tag.as_deref().unwrap_or("нет")
         );
         if self.test_only {
-            output
-                .push_str("Тестовый комплект native-desktop. Не устанавливать и не публиковать.\n");
+            output.push_str(self.warning());
+            output.push('\n');
+            if let Some(origin) = &self.origin {
+                output.push_str(&format!("Адрес стенда: {origin}\n"));
+            }
         }
         if let Some(version) = &self.version {
             output.push_str(&format!(
