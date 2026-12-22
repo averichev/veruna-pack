@@ -159,6 +159,46 @@ pub(super) fn codesign(project: &Project, app: &Path) -> Result<()> {
     Ok(())
 }
 
+// vpk signs again after adding UpdateMac. Use the actual leaf from both slices,
+// never a display name, the first available key or a product-specific setting.
+pub(super) fn signing_identity(project: &Project, code: &Path) -> Result<String> {
+    let temp = tempfile::tempdir()?;
+    let leaf = |arch: &str| -> Result<Option<Vec<u8>>> {
+        let output = process::command(project, "/usr/bin/codesign", temp.path())
+            .args(["--display", "--verbose", "--arch", arch])
+            .arg(format!("--extract-certificates={arch}-"))
+            .arg(code)
+            .output()?;
+        let detail = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success(), "Чтение подписи {arch}: {detail}");
+        let cert = temp.path().join(format!("{arch}-0"));
+        if !cert.try_exists()? {
+            ensure!(
+                detail.lines().any(|line| line == "Signature=adhoc"),
+                "Не удалось определить сертификат подписи {arch}"
+            );
+            return Ok(None);
+        }
+        Ok(Some(read_limited(&cert, 1024 * 1024)?))
+    };
+    let cert = leaf("arm64")?;
+    ensure!(cert == leaf("x86_64")?, "Разные подписи arm64 и x86_64");
+    if cert.is_none() {
+        return Ok("-".into());
+    }
+    // codesign uses the SHA-1 fingerprint as an exact Keychain selector.
+    let hash = process::capture(
+        process::command(project, "/usr/bin/shasum", temp.path()).args(["-a", "1", "arm64-0"]),
+        "отпечаток сертификата macOS",
+    )?;
+    let id = hash.split_whitespace().next().unwrap_or_default();
+    ensure!(
+        id.len() == 40 && id.bytes().all(|c| c.is_ascii_hexdigit()),
+        "Некорректный отпечаток сертификата macOS"
+    );
+    Ok(id.to_owned())
+}
+
 fn check_version(project: &Project, exe: &Path, version: &str) -> Result<()> {
     let mut stdout = tempfile::tempfile()?;
     let mut child = process::command(project, exe, &project.root)

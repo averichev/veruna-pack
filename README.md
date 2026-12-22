@@ -388,12 +388,18 @@ veruna-pack verify "$mac_dir" --platform macos
 В [macOS pack](https://docs.velopack.io/reference/cli/content/vpk-osx)
 `--packDir` указывает на сам `Fyva.app`. После добавления `UpdateMac` и `sq.version`
 упаковщик [повторно подписывает приложение](https://github.com/velopack/velopack/blob/1.2.161/src/vpk/Velopack.Packaging.Unix/Commands/OsxPackCommandRunner.cs)
-с `--signAppIdentity -`. Проверка распаковывает `.pkg` через `pkgutil --expand-full`,
-сверяет содержимое с `.nupkg` и запускает `codesign --verify --strict` на итоговом
-приложении. Исходный Info.plist сохраняется целиком, включая `local.fyva.Fyva`
-и `LSUIElement`. Подпись ad hoc служит локальной проверке целостности кода.
-Подпись метаданных издателем, подпись установщика для распространения и
-нотариализация решают разные задачи.
+тем же сертификатом, что использовался при сборке `.app`. VerunaPack сравнивает
+сертификаты arm64 и x86_64 и передаёт отпечаток в `--signAppIdentity`. Закрытый
+ключ должен быть доступен `codesign` в связке ключей сборщика. Только для входной
+подписи ad hoc используется `--signAppIdentity -`. При разных сертификатах,
+ошибке чтения подписи или смене сертификата внутри `.nupkg` выпуск останавливается.
+
+Проверка распаковывает `.pkg` через `pkgutil --expand-full`, сверяет исполняемый
+файл и ресурсы подписи с `.nupkg` и запускает `codesign --verify --strict`
+для обеих архитектур. Исходный Info.plist сохраняется целиком, включая
+`local.fyva.Fyva` и `LSUIElement`. Подпись приложения внутри пакетов независима
+от подписи метаданных издателем. Сам установщик `.pkg` остаётся без подписи
+Developer ID Installer и нотариального заверения Apple.
 
 ### Передача в Windows и обратно
 
@@ -504,6 +510,11 @@ cargo test --locked --test native -- --ignored
 Результаты и пример плана приведены в [отчёте приёмки](docs/acceptance.md#native-desktop-и-velopack-для-фывы).
 В обычных тестах на Mac используется заменитель `vpk`, временный Git, отдельная
 пара Ed25519, Python 3 и системные `clang`, `codesign`, `pkgbuild`, `productbuild`, `pkgutil`.
+
+По умолчанию тестовое приложение получает подпись ad hoc. Чтобы проверить
+сохранение постоянной подписи и отказ при её подмене на ad hoc, задайте
+`VERUNA_TEST_MACOS_IDENTITY` с 40-значным отпечатком тестового сертификата
+и запустите `cargo test --locked --test native -- --include-ignored`.
 
 ## Правила версии и changelog
 

@@ -16,6 +16,7 @@ import zipfile
 env = os.environ
 args = sys.argv[1:]
 mode = env.get("TEST_FAILURE")
+identity = env.get("TEST_APP_IDENTITY", "-")
 assert not {"TEST_KEY", "TEST_PASSWORD", "CARGO_BUILD_TARGET"} & env.keys()
 assert not any(k.upper().startswith("VPK_") for k in env)
 assert not any("PRIVATE KEY" in a for a in sys.argv)
@@ -52,7 +53,7 @@ def stage():
     (cache / "main.c").write_text(code)
     run("clang", "-arch", "arm64", "-arch", "x86_64", cache / "main.c",
         "-o", contents / "MacOS/Fyva")
-    run("codesign", "--force", "--sign", "-", app)
+    run("codesign", "--force", "--sign", identity, "--timestamp=none", app)
 
 
 def macos(app, installer, spec, archive, version):
@@ -64,7 +65,8 @@ def macos(app, installer, spec, archive, version):
         (contents / "Resources/sq.version").write_bytes(spec)
         (contents / "MacOS/sq.version").symlink_to("../Resources/sq.version")
         if mode != "broken-signature":
-            run("codesign", "--force", "--sign", "-", contents.parent)
+            signer = "-" if mode == "ad-hoc-downgrade" else identity
+            run("codesign", "--force", "--sign", signer, "--timestamp=none", contents.parent)
         component = Path(work) / "1.pkg"
         run("pkgbuild", "--root", root, "--install-location", "/Applications",
             "--identifier", "local.fyva.Fyva", "--version", version, component)
@@ -97,7 +99,7 @@ def pack():
         expected["--runtime"] = "win-x64"
         assert source.parent == Path.cwd() and [f.name for f in source.iterdir()] == [main]
     else:
-        expected.update({"--bundleId": "local.fyva.Fyva", "--packTitle": "Fyva", "--signAppIdentity": "-"})
+        expected.update({"--bundleId": "local.fyva.Fyva", "--packTitle": "Fyva", "--signAppIdentity": identity})
         assert source.name == "Fyva.app"
     assert options == expected, options
     os_name, rid = ("win", "win-x64") if windows else ("osx", "osx")

@@ -69,11 +69,12 @@ pub fn build(
         fs::create_dir(&dir)?;
         let channel = native.channel(target);
         let mut cmd = process::command(project, "vpk", work);
-        let exe = if target.os == "windows" {
+        let (exe, signer) = if target.os == "windows" {
             cmd.args(["[win]", "pack", "--runtime", "win-x64"]);
-            &native.windows.as_ref().unwrap().main_exe
+            (&native.windows.as_ref().unwrap().main_exe, None)
         } else {
             let mac = native.macos.as_ref().unwrap();
+            let identity = stage::signing_identity(project, &input)?;
             cmd.args([
                 "pack",
                 "--bundleId",
@@ -81,9 +82,9 @@ pub fn build(
                 "--packTitle",
                 mac.bundle.trim_end_matches(".app"),
                 "--signAppIdentity",
-                "-",
+                &identity,
             ]);
-            &mac.main_exe
+            (&mac.main_exe, Some(identity))
         };
         cmd.args([
             "--skip-updates",
@@ -114,7 +115,13 @@ pub fn build(
         process::run(&mut cmd, &format!("vpk pack ({channel})"))?;
         let names = native.names(project, &version, target);
         check_index(native, target, &version, &dir, &names)?;
-        package::check_input(&dir.join(&names.package), original, digest)?;
+        package::check_input(
+            project,
+            &dir.join(&names.package),
+            original,
+            digest,
+            signer.as_deref().map(|id| (exe.as_str(), id)),
+        )?;
         for name in [names.package, names.installer] {
             fs::rename(dir.join(&name), output.join(&name))?;
         }

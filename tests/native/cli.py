@@ -25,6 +25,9 @@ password = uuid.uuid4().hex
 private = key.read_text().splitlines()[1]
 git_bin = shutil.which("git")
 env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG") if k in os.environ}
+if identity := os.environ.get("VERUNA_TEST_MACOS_IDENTITY"):
+    assert len(identity) == 40 and all(c in "0123456789abcdefABCDEF" for c in identity)
+    env["TEST_APP_IDENTITY"] = identity.lower()
 env.update(PATH=str(tools) + os.pathsep + env["PATH"], GIT_CONFIG_GLOBAL="/dev/null",
            GIT_CONFIG_NOSYSTEM="1", VPK_CHANNEL="wrong", VPK_SKIP_VELOPACK_APP_CHECK="true",
            CARGO_BUILD_TARGET="invalid")
@@ -200,6 +203,8 @@ for mode, error in [
     build("windows", failure=error, mode=mode)
 build("macos", failure="не подтвердило", mode="app-version")
 build("macos", failure="подписи", mode="broken-signature")
+if "TEST_APP_IDENTITY" in env:
+    build("macos", failure="vpk изменил сертификат", mode="ad-hoc-downgrade")
 build(failure="один Full", mode="delta")
 assert not git("tag") and not list((repo / "releases").glob("0.*"))
 build()
