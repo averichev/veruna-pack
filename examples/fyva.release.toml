@@ -1,0 +1,28 @@
+# Тестовый профиль. В клиенте пока нет обработки событий Velopack.
+# Не устанавливать и не публиковать эти сборки.
+slug = "fyva"
+profile = "native-desktop"
+app = "."
+targets = [
+  { os = "macos", arch = "universal" },
+  { os = "windows", arch = "x86_64" },
+]
+
+[native]
+pack_id = "Fyva"
+
+[native.macos]
+stage_script = "run.sh"
+bundle = "Fyva.app"
+bundle_id = "local.fyva.Fyva"
+main_exe = "Fyva"
+channel = "osx-universal"
+
+[native.windows]
+main_exe = "fyva.exe"
+channel = "win-x64"
+
+[signing]
+identity = "release/identity.json"
+private_key_env = "FYVA_SIGNING_KEY"
+password_env = "FYVA_KEY_PASSPHRASE"

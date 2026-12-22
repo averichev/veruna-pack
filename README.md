@@ -28,7 +28,7 @@ make update
 
 Проверьте установку командой `veruna-pack --version`.
 CLI устанавливается из каталога **утилиты**, а `veruna-pack build` запускается
-из каталога **продукта**. `release.toml` нужен только для нестандартных настроек.
+из каталога **продукта**. Для [native-desktop](#тестовый-профиль-native-desktop-для-фывы) требуется явный `release.toml`.
 
 Для обновления в копии **утилиты**:
 
@@ -81,8 +81,8 @@ veruna-pack plan
 veruna-pack build
 ```
 
-`release.toml` не требуется: CLI определяет приложение и параметры по его
-существующим манифестам. `plan` читает проект и Git, не открывает закрытых
+Для standalone и Tauri можно обойтись без `release.toml`. CLI определяет
+приложение и параметры по существующим манифестам. `plan` читает проект и Git, не открывает закрытых
 ключей, не собирает приложение и не создаёт файлов. `plan --json` возвращает
 те же данные с полем `changelog`. Можно добавить две цели в Makefile:
 
@@ -283,6 +283,228 @@ Tauri получает override с версией, включёнными bundle
 Изменения, которые сама Tauri вносит в Cargo-файлы, остаются во временном snapshot.
 Манифесты, lock-файлы и исходники рабочего дерева продукта не переписываются.
 
+## Тестовый профиль native-desktop для Фывы
+
+**Только для локальной проверки. Не устанавливайте и не публикуйте эти сборки.**
+В Фыве ещё предстоит подключить SDK и обработать [события Velopack](https://docs.velopack.io/integrating/hooks)
+до запуска GUI. План и локальный `release.json` содержат `"test_only": true`.
+Все команды сборки ниже выполняются в изолированных копиях. Теги остаются в них.
+
+Профиль подключается явно через [release.toml для Фывы](examples/fyva.release.toml).
+Корневой `Cargo.toml` даёт базовую версию пакета `layout-detector`. Дальше
+действуют обычные правила тегов и Conventional Commits. Каждая часть итогового
+`X.Y.Z` должна быть в диапазоне 0–65535. Задайте одну или обе цели и
+соответствующие секции `[native.macos]` и `[native.windows]`. У целей разные каналы.
+Сценарий Mac задаётся относительно `app`, путь к публичной идентичности относительно
+корня Git. Секции `[frontend]`, `[rust]`, `[bundle]` и `[tauri]` несовместимы с
+этим профилем. Linux пока не поддерживается.
+
+### Подготовка Mac и тестовой идентичности
+
+Для этих команд нужны Git, Bash, Python 3, OpenSSL с Ed25519, Rust и Xcode Command
+Line Tools. Для упаковки нужен .NET SDK и отдельно установленный
+[vpk 1.2.161](https://www.nuget.org/packages/vpk/1.2.161).
+Node, Docker и Tauri этому профилю не нужны. Начните в каталоге VerunaPack.
+Укажите путь к существующему репозиторию Фывы в `fyva`.
+
+```bash
+set -euo pipefail
+pack_root="$PWD"
+fyva="$HOME/Documents/Проекты/Фыва"
+cargo build --locked
+bin=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/debug")')
+export PATH="$bin:$HOME/.local/bin:$PATH"
+
+# Разовая установка инструментов для сборки
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+dotnet tool install --tool-path "$HOME/.local/bin" vpk --version 1.2.161
+vpk --help --skip-updates
+
+work="$(mktemp -d)/Fyva exchange"
+"$pack_root/examples/prepare-fyva-test.sh" "$fyva" "$work" 93279321b8d99cbe37b4dc1996b1576600ee110d
+cd "$work/Fyva test"
+```
+
+Если на Apple silicon .NET из Homebrew виден только самому `dotnet`, задайте
+`export DOTNET_ROOT_ARM64="$(brew --prefix dotnet)/libexec"` перед вызовом `vpk`.
+VerunaPack читает версию из заголовка `vpk --help --skip-updates` и сам инструменты
+не устанавливает. Упаковка запускается с `--skip-updates --delta None --noPortable`
+в пустом каталоге для каждой цели. Штатные проверки SDK сохраняются.
+
+[Скрипт подготовки](examples/prepare-fyva-test.sh) принимает новый абсолютный путь
+вне исходников. Он делает `git archive` указанного коммита, создаёт отдельный Git-репозиторий
+и копирует `examples/fyva.release.toml` в его корень под именем `release.toml`.
+Для каждого запуска `openssl genpkey -algorithm Ed25519` создаёт тестовый ключ
+`$work/test.pem` снаружи копии. Скрипт извлекает из публичного DER 32 байта
+Ed25519, кодирует их в base64url без дополнения и создаёт `release/identity.json`.
+Формат файла показан на открытых данных [тестового вектора](tests/fixtures/native-update.json).
+
+```json
+{
+  "product_id": "b54ca4c7-e588-4844-b7bb-6ae05e59634d",
+  "updates": {
+    "public_key": {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw"
+    }
+  }
+}
+```
+
+Скрипт подставляет новый UUID в канонической записи и свой открытый ключ.
+Он выполняет `git add -- release.toml release/identity.json` и создаёт
+`fix: Добавлены настройки тестовой сборки`. Оба файла участвуют в отпечатке и
+проверке снимка Git. Именно этот новый SHA попадёт в план и `fyva.bundle`.
+Храните тестовый ключ отдельно от исходников и не используйте ключи других продуктов.
+Для зашифрованного PKCS#8 пароль читается из `FYVA_KEY_PASSPHRASE`.
+
+### План и macOS Universal
+
+```bash
+set -euo pipefail
+: "${work:?Задайте путь к каталогу обмена}"
+cd "$work/Fyva test"
+unset FYVA_SIGNING_KEY FYVA_KEY_PASSPHRASE
+veruna-pack plan --platform all --json > "$work/plan.json"
+release_dir=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["release_dir"] or sys.exit(1))' < "$work/plan.json")
+cat "$work/plan.json"
+
+veruna-pack plan --platform macos --json > "$work/mac.json"
+mac_dir=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["release_dir"] or sys.exit(1))' < "$work/mac.json")
+FYVA_SIGNING_KEY="$work/test.pem" veruna-pack build --platform macos
+veruna-pack verify "$mac_dir" --platform macos
+```
+
+План работает без SDK, `vpk`, приватного ключа и Windows-входа. При отсутствии
+релизного изменения поля `version` и `release_dir` равны `null`, список файлов пуст.
+При сборке [скрипт Фывы](https://github.com/averichev/fyva/blob/93279321b8d99cbe37b4dc1996b1576600ee110d/run.sh)
+из снимка `source_commit` получает только `--stage`, версию плана в
+`VERUNA_RELEASE_VERSION`, `VERUNA_TARGET=macos-universal`, абсолютный пустой
+`VERUNA_OUTPUT_DIR` и отдельный `CARGO_TARGET_DIR` в кэше VerunaPack.
+До упаковки проверяются plist, два среза Mach-O, подпись и вывод `--version`
+с таймаутом 10 секунд. GUI не запускается.
+
+В [macOS pack](https://docs.velopack.io/reference/cli/content/vpk-osx)
+`--packDir` указывает на сам `Fyva.app`. После добавления `UpdateMac` и `sq.version`
+упаковщик [повторно подписывает приложение](https://github.com/velopack/velopack/blob/1.2.161/src/vpk/Velopack.Packaging.Unix/Commands/OsxPackCommandRunner.cs)
+с `--signAppIdentity -`. Проверка распаковывает `.pkg` через `pkgutil --expand-full`,
+сверяет содержимое с `.nupkg` и запускает `codesign --verify --strict` на итоговом
+приложении. Исходный Info.plist сохраняется целиком, включая `local.fyva.Fyva`
+и `LSUIElement`. Подпись ad hoc служит локальной проверке целостности кода.
+Подпись метаданных издателем, подпись установщика для распространения и
+нотариализация решают разные задачи.
+
+### Передача в Windows и обратно
+
+Передайте в доверенную Windows-среду только `$work/plan.json`, `$work/fyva.bundle`
+и [fyva-windows-stage.ps1](examples/fyva-windows-stage.ps1) из VerunaPack.
+Закрытый ключ остаётся на Mac. На Windows x64 нужны Git, PowerShell,
+Visual Studio Build Tools с Desktop development with C++, Windows SDK и
+Rust MSVC x64. Используйте новый каталог клона и новый выходной каталог.
+Команды PowerShell предполагают, что три входных файла уже лежат в `$work`.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$work = 'C:\Fyva exchange'
+rustup target add x86_64-pc-windows-msvc
+git clone --branch main "$work\fyva.bundle" "$work\Fyva test"
+if ($LASTEXITCODE -ne 0) { throw 'git clone failed' }
+Set-Location -LiteralPath "$work\Fyva test"
+powershell.exe -NoProfile -File "$work\fyva-windows-stage.ps1" -Plan "$work\plan.json" -Output "$work\windows stage"
+if ($LASTEXITCODE -ne 0) { throw 'Windows stage failed' }
+```
+
+Скрипт проверяет план, чистоту копии и совпадение HEAD. Затем вызывает
+`.\start-windows.cmd --stage` с той же версией, `VERUNA_TARGET=windows-x86_64`
+и пустым `VERUNA_OUTPUT_DIR` в `payload`. [Build.ps1](https://github.com/averichev/fyva/blob/93279321b8d99cbe37b4dc1996b1576600ee110d/desktop/windows/Build.ps1)
+проверяет PE, ресурсы версии и вывод `--version` на Windows.
+Верните в `$work/windows stage` на Mac ровно два файла, сохранив структуру
+`stage.json` и `payload/fyva.exe`. Сопроводительный JSON содержит
+`source_commit`, `version`, `target`, `file_name`, `size_bytes` и `sha256`.
+Он выявляет перепутанные сборки и повреждение при передаче. Доверие к источнику
+обеспечивают Windows-среда и способ передачи.
+
+```bash
+set -euo pipefail
+: "${work:?Задайте путь к каталогу обмена}"
+cd "$work/Fyva test"
+release_dir=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["release_dir"] or sys.exit(1))' < "$work/plan.json")
+FYVA_SIGNING_KEY="$work/test.pem" veruna-pack build --platform all --windows-stage "$work/windows stage"
+veruna-pack verify "$release_dir" --platform all
+ls -1 "$release_dir"
+```
+
+Для отдельного комплекта Windows замените `all` на `windows` в плане, сборке
+и проверке. Для новой общей сборки отсутствие или ошибка Windows-входа
+прерывает всю операцию до запуска скрипта Mac. VerunaPack сверяет размер и хеш
+временной копии, проверяет PE x64 GUI, строки FileVersion и ProductVersion,
+числовые версии `X,Y,Z,0` и передаёт каталог этой копии в
+[`vpk [win] pack`](https://docs.velopack.io/packaging/cross-compiling)
+с [`--runtime win-x64`](https://docs.velopack.io/reference/cli/content/vpk-windows).
+На Mac файлы CMD, EXE и установщики не запускаются. Проверяется вложенный в Setup
+полный пакет. Повторный `build` готового выпуска и `verify` обходятся без
+`vpk`, приватного ключа, папки Windows и сети. Для проверки Mac нужны штатные
+`pkgutil` и `codesign`.
+
+### Файлы и будущий контракт Releases
+
+Для версии `0.2.1` [правила имён Velopack](https://github.com/velopack/velopack/blob/1.2.161/src/vpk/Velopack.Core/DefaultName.cs)
+и профиль дают следующие файлы.
+
+| Target Releases | Роль и формат | Имя |
+| --- | --- | --- |
+| `darwin-universal` | `installer/pkg` | `Fyva-osx-universal-Setup.pkg` |
+| `darwin-universal` | `archive/nupkg` | `Fyva-0.2.1-osx-universal-full.nupkg` |
+| `darwin-universal` | `archive/json` | `fyva-0.2.1-macos-universal-update.json` |
+| `windows-x86_64` | `installer/exe` | `Fyva-win-x64-Setup.exe` |
+| `windows-x86_64` | `archive/nupkg` | `Fyva-0.2.1-win-x64-full.nupkg` |
+| `windows-x86_64` | `archive/json` | `fyva-0.2.1-windows-x86_64-update.json` |
+
+В каждом каталоге также есть `CHANGELOG.md`, `release.json` и `SHA256SUMS`.
+Итого шесть файлов в `releases/0.2.1-macos-universal` или
+`releases/0.2.1-windows-x86_64`, девять в `releases/0.2.1`.
+Временный `releases.<channel>.json` служит для сверки одного `Full` с байтами
+пакета при упаковке. Локальный `release.json` описывает весь комплект.
+Публичный `manifest.json` в будущем сформирует Releases.
+
+Каждый `*-update.json` содержит только поле `jws` с Compact JWS. Заголовок
+содержит `alg=EdDSA`, `typ=veruna-native-update+jws` и `kid` по RFC 7638.
+Проверяйте подпись Ed25519 по ключу из закреплённой идентичности приложения.
+Подписаны `schema_version=1`, `product_id`, `slug`, `pack_id`, `version`,
+`source_commit`, `target`, `channel`, объекты `package` и `installer`.
+В каждом объекте есть `file_name`, `size_bytes` и `sha256` в нижнем регистре
+по окончательным байтам. [Эталон для клиента](tests/fixtures/native-update.json)
+содержит тестовый JWK, заголовок, ожидаемое содержимое и подписанный JSON.
+Хеши в этом примере соответствуют строкам `test package` и `test installer` без перевода строки.
+
+При будущей [публикации](https://github.com/averichev/releases/blob/c2928c21b0b09547a5c19579a378cb6af49903b7/src/http/api_publish.rs)
+обе платформы передаются одним запросом без роли `updater` и полей `signature`
+и `standalone_signature`. В [публичном манифесте](https://github.com/averichev/releases/blob/c2928c21b0b09547a5c19579a378cb6af49903b7/src/services/manifest.rs)
+архивы не получают `signed_metadata`. Клиент находит пару JSON и nupkg
+одной версии в `latest_by_type.archive[target]`, проверяет подпись, продукт,
+платформу, канал, размер и хеш пакета. Имя для Velopack берётся из подписанного
+`package.file_name`. Этот этап завершается локальной проверкой.
+
+### Воспроизводимая проверка с настоящим vpk
+
+Из каталога VerunaPack с настроенными выше `PATH` и `fyva` выполните команды
+отдельно от обычного `cargo test --locked`.
+
+```bash
+cd "$pack_root"
+cargo test --locked --test native -- --ignored
+./scripts/check-fyva-velopack.sh "$fyva" 93279321b8d99cbe37b4dc1996b1576600ee110d
+```
+
+Первый прогон использует настоящий `vpk` для небольшого приложения Mac и
+синтетического PE с ресурсом версии. Второй собирает настоящую Фыву для Mac,
+показывает план и файлы, удаляет временный приватный ключ и повторяет проверку
+и `build`. Для проверки с настоящим MSVC-бинарником пройдите шаги обмена выше.
+Результаты и пример плана приведены в [отчёте приёмки](docs/acceptance.md#native-desktop-и-velopack-для-фывы).
+В обычных тестах на Mac используется заменитель `vpk`, временный Git, отдельная
+пара Ed25519, Python 3 и системные `clang`, `codesign`, `pkgbuild`, `productbuild`, `pkgutil`.
+
 ## Правила версии и changelog
 
 Основа — наибольший по SemVer стабильный достижимый тег `vX.Y.Z`.
@@ -434,9 +656,10 @@ Standalone запускает `version_args` нативного бинарник
 ## Проверки
 
 ```sh
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --all -- --check
 cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+git diff --check
 ```
 
 Тесты транзакций используют временные Git-репозитории, настоящие ключи и bare

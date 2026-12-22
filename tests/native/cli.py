@@ -1,0 +1,244 @@
+"""Exercise the CLI and local Git transaction with a mock or opt-in real vpk."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import uuid
+
+from pe import pe
+
+
+cli, work, public, packer = sys.argv[1:]
+work = Path(work).resolve()
+here = Path(__file__).resolve().parent
+repo = work / "test repository"
+tools = work / "test tools"
+stage = work / "windows stage"
+exe = stage / "payload/fyva.exe"
+key = work / "test.pem"
+password = uuid.uuid4().hex
+private = key.read_text().splitlines()[1]
+git_bin = shutil.which("git")
+env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG") if k in os.environ}
+env.update(PATH=str(tools) + os.pathsep + env["PATH"], GIT_CONFIG_GLOBAL="/dev/null",
+           GIT_CONFIG_NOSYSTEM="1", VPK_CHANNEL="wrong", VPK_SKIP_VELOPACK_APP_CHECK="true",
+           CARGO_BUILD_TARGET="invalid")
+repo.mkdir()
+tools.mkdir()
+exe.parent.mkdir(parents=True)
+
+
+def git(*args):
+    return subprocess.check_output([git_bin, *args], cwd=repo, env=env, text=True).strip()
+
+
+def commit(message):
+    git("add", "Cargo.toml", "release.toml", "identity.json", "run.sh")
+    git("commit", "-qm", message)
+
+
+def vp(*args, failure=None, mode=""):
+    result = subprocess.run([cli, *args], env=dict(env, TEST_FAILURE=mode),
+                            cwd=repo, text=True, capture_output=True, timeout=90)
+    logs = result.stdout + result.stderr
+    assert password not in logs and private not in logs
+    assert result.returncode == (0 if failure is None else 1), (args, mode, logs)
+    if failure is not None:
+        assert failure in logs, (args, mode, logs)
+    return result.stdout
+
+
+def plan(os_name="all"):
+    return json.loads(vp("plan", "--platform", os_name, "--json"))
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def prepare(p, data=None, **changes):
+    if data is None:
+        data = pe(p["version"])
+    exe.write_bytes(data)
+    meta = dict(source_commit=p["source_commit"], version=p["version"], target="windows-x86_64",
+                file_name=exe.name, size_bytes=len(data), sha256=digest(data))
+    meta.update(changes)
+    (stage / "stage.json").write_text(json.dumps(meta))
+
+
+def build(platform="all", **kwargs):
+    args = [] if platform == "macos" else ["--windows-stage", stage]
+    vp("build", "--platform", platform, *args, **kwargs)
+
+
+def check(p):
+    directory = repo / p["release_dir"]
+    vp("verify", directory, "--platform", "all" if len(p["platforms"]) == 2 else p["platforms"][0].split("-")[0])
+    assert sorted(f.name for f in directory.iterdir()) == p["files"]
+    manifest = json.loads((directory / "release.json").read_bytes())
+    assert manifest["test_only"] and manifest["source_commit"] == git("rev-parse", "HEAD")
+    for item in manifest["artifacts"]:
+        assert "signature" not in item and item["roles"] in [["archive"], ["installer"]]
+        target = "darwin-universal" if item["os"] == "macos" else "windows-x86_64"
+        assert item["update_targets"] == [target]
+        if item["name"].endswith("-update.json"):
+            envelope = json.loads((directory / item["name"]).read_bytes())
+            assert list(envelope) == ["jws"]
+            data = json.loads(base64.urlsafe_b64decode(envelope["jws"].split(".")[1] + "=="))
+            assert data["target"] == target and data["version"] == p["version"]
+            for field in ("installer", "package"):
+                info = data[field]
+                content = (directory / info["file_name"]).read_bytes()
+                assert len(content) == info["size_bytes"] and digest(content) == info["sha256"]
+    return {f.name: f.read_bytes() for f in directory.iterdir()}
+
+
+def tamper(directory, original, changes):
+    # Recompute both unsigned records, leaving only the publisher's signature to catch this.
+    manifest = json.loads(original["release.json"])
+    for item in manifest["artifacts"]:
+        if item["name"] in changes:
+            content = changes[item["name"]]
+            (directory / item["name"]).write_bytes(content)
+            item.update(sha256=digest(content), size_bytes=len(content))
+    (directory / "release.json").write_text(json.dumps(manifest))
+    (directory / "SHA256SUMS").write_text("".join(
+        f"{digest((directory / name).read_bytes())}  {name}\n"
+        for name in sorted(original) if name != "SHA256SUMS"))
+    vp("verify", directory, failure="JWS")
+    for name in [*changes, "release.json", "SHA256SUMS"]:
+        (directory / name).write_bytes(original[name])
+
+
+git("init", "-q", "-b", "main")
+git("config", "user.name", "Local Test")
+git("config", "user.email", "test@example.invalid")
+config = (here.parents[1] / "examples/fyva.release.toml").read_text()
+config = config.replace("release/identity.json", "identity.json")
+config = config.replace("FYVA_SIGNING_KEY", "TEST_KEY").replace("FYVA_KEY_PASSPHRASE", "TEST_PASSWORD")
+(repo / "release.toml").write_text(config)
+(repo / "Cargo.toml").write_text("[package]\nname='test'\nversion='0.2.0'\n")
+(repo / "identity.json").write_text(json.dumps(dict(product_id=str(uuid.uuid4()),
+    updates=dict(public_key=dict(kty="OKP", crv="Ed25519", x=public)))))
+shutil.copy(here / "tools.py", repo / "run.sh")
+(repo / "run.sh").chmod(0o755)
+commit("fix: first release")
+p = plan()
+assert p["source_commit"] == git("rev-parse", "HEAD") and p["test_only"]
+assert p["platforms"] == ["macos-universal", "windows-x86_64"]
+assert p["version"] == "0.2.1" and p["release_dir"] == "releases/0.2.1"
+assert p["files"] == sorted(["release.json", "CHANGELOG.md", "SHA256SUMS",
+    "Fyva-0.2.1-osx-universal-full.nupkg", "Fyva-osx-universal-Setup.pkg",
+    "Fyva-0.2.1-win-x64-full.nupkg", "Fyva-win-x64-Setup.exe",
+    "fyva-0.2.1-macos-universal-update.json", "fyva-0.2.1-windows-x86_64-update.json"])
+assert not git("status", "--porcelain") and not git("tag") and not (repo / "releases").exists()
+assert len(plan("windows")["files"]) == len(plan("macos")["files"]) == 6
+
+(tools / "git").write_text("""#!/bin/sh
+test -z "$TEST_KEY$TEST_PASSWORD$VPK_CHANNEL" || exit 89
+exec /usr/bin/git "$@"
+""")
+(tools / "git").chmod(0o755)
+env.update(TEST_KEY=key.read_text(), TEST_PASSWORD=password)
+if packer == "real":
+    env.update({k: v for k, v in os.environ.items() if k.startswith("DOTNET_")})
+    prepare(p)
+    build()
+    check(p)
+    sys.exit(0)
+
+vp("build", "--platform", "all", failure="--windows-stage")
+for field, value in [("source_commit", "f" * 40), ("version", "1.0.0"), ("target", "windows-arm64"),
+                     ("file_name", "FYVA.EXE"), ("size_bytes", 1), ("sha256", "0" * 64)]:
+    prepare(p, **{field: value})
+    build(failure="stage.json" if field != "size_bytes" else "размер")
+prepare(p)
+extra = exe.parent / "extra"
+extra.touch()
+build(failure="состав")
+extra.unlink()
+exe.rename(work / "link-target")
+exe.symlink_to(work / "link-target")
+build(failure="файл")
+exe.unlink()
+prepare(p, b"broken")
+build(failure="Повреждённый PE")
+for offset in (0x84, 0x98 + 68):
+    data = bytearray(pe(p["version"]))
+    struct.pack_into("<H", data, offset, 3)
+    prepare(p, data)
+    build(failure="PE x64 GUI")
+valid = pe(p["version"])
+fixed = valid.index(bytes.fromhex("bd04effe"))
+for offset in (fixed + 8, fixed + 12, fixed + 16, fixed + 20,
+               valid.index("0.2.1".encode("utf-16le")), valid.rindex("0.2.1".encode("utf-16le"))):
+    data = bytearray(valid)
+    data[offset] ^= 1
+    prepare(p, data)
+    build(failure="VERSIONINFO")
+assert not (repo / ".git/veruna-pack-cache/native-desktop/versions").exists()
+prepare(p)
+original_path = env["PATH"]
+env["PATH"] = "/bin:/usr/bin"
+build("windows", failure="dotnet tool install")
+env["PATH"] = original_path
+shutil.copy(here / "tools.py", tools / "vpk")
+(tools / "vpk").chmod(0o755)
+for mode, error in [
+    ("old", "dotnet tool install"), ("missing", "один Full"), ("duplicate", "один Full"),
+    ("delta", "один Full"), ("extra", "Лишний файл"), ("hash", "SHA-256"), ("size", "SHA-256"),
+    ("path", "индексе"), ("case", "индексе"), ("id", "индексе"), ("channel", "индексе"),
+    ("version", "индексе"), ("replace", "vpk изменил"), ("nuspec", "nuspec"),
+    ("traversal", "путь ZIP"), ("setup", "Windows Setup"),
+    ("duplicate-name", "Повтор имён"), ("duplicate-case", "путь ZIP"),
+]:
+    build("windows", failure=error, mode=mode)
+build("macos", failure="не подтвердило", mode="app-version")
+build("macos", failure="подписи", mode="broken-signature")
+build(failure="один Full", mode="delta")
+assert not git("tag") and not list((repo / "releases").glob("0.*"))
+build()
+first = check(p)
+directory = repo / p["release_dir"]
+for name in ("Fyva-0.2.1-win-x64-full.nupkg", "Fyva-osx-universal-Setup.pkg"):
+    tamper(directory, first, {name: first[name] + b"!"})
+a, b = [name for name in first if name.endswith("-update.json")]
+tamper(directory, first, {a: first[b], b: first[a]})
+assert check(p) == first
+
+(repo / "Cargo.toml").write_text((repo / "Cargo.toml").read_text() + "# patch\n")
+commit("fix: second release")
+second = plan()
+assert second["version"] == "0.2.2" and second["previous_tag"] == "v0.2.1"
+shutil.rmtree(stage)
+mac = plan("macos")
+build("macos")
+check(mac)
+exe.parent.mkdir(parents=True)
+prepare(second)
+build()
+saved = check(second)
+versions = (repo / ".git/veruna-pack-cache/native-desktop/versions").read_text().splitlines()
+assert versions[-3:] == ["0.2.1", "0.2.2", "0.2.2"]
+assert {f.name: f.read_bytes() for f in directory.iterdir()} == first
+
+# Recovery after the directory move, before the tag. No key, input, or vpk remains.
+del env["TEST_KEY"], env["TEST_PASSWORD"]
+key.unlink()
+shutil.rmtree(stage)
+shutil.rmtree(tools)
+env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+git("tag", "-d", "v0.2.2")
+vp("build", "--platform", "all")
+assert git("rev-parse", "v0.2.2^{}") == second["source_commit"]
+vp("build", "--platform", "all")
+assert check(second) == saved
+for file in (repo / "releases").rglob("*"):
+    if file.is_file():
+        blob = file.read_bytes()
+        assert password.encode() not in blob and private.encode() not in blob, file

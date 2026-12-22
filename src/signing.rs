@@ -25,7 +25,7 @@ struct Jwk {
     x: String,
 }
 
-fn jwk(project: &Project) -> Result<(VerifyingKey, String)> {
+pub(crate) fn jwk(project: &Project) -> Result<(VerifyingKey, String)> {
     let source = project.identity.get("updates").unwrap_or(&project.identity);
     let key = source
         .get("public_key")
@@ -56,6 +56,15 @@ pub fn expand(path: &Path) -> Result<PathBuf> {
     Ok(path.to_owned())
 }
 
+fn read_secret(project: &Project, path: &Path) -> std::io::Result<String> {
+    if project.config.profile == Profile::NativeDesktop
+        && path.canonicalize()?.starts_with(&project.root)
+    {
+        return Err(std::io::Error::other("Храните закрытый ключ вне проекта"));
+    }
+    fs::read_to_string(path)
+}
+
 fn secret(project: &Project) -> Result<Zeroizing<String>> {
     let settings = &project.config.signing;
     let name = &settings.private_key_env;
@@ -66,7 +75,7 @@ fn secret(project: &Project) -> Result<Zeroizing<String>> {
                 format!("Укажите путь к закрытому ключу в переменной {name} или в signing.private_key_file")
             })?;
             let path = project.root.join(expand(file)?);
-            return fs::read_to_string(&path).map(Zeroizing::new).map_err(|error| {
+            return read_secret(project, &path).map(Zeroizing::new).map_err(|error| {
                 anyhow::anyhow!(
                     "Не удалось прочитать файл закрытого ключа «{}» ({error}).\n\
                      Укажите путь к существующему ключу в переменной {name} или в signing.private_key_file.",
@@ -86,15 +95,17 @@ fn secret(project: &Project) -> Result<Zeroizing<String>> {
     }
     let path = project.root.join(expand(Path::new(value.as_str()))?);
     // The environment value may be malformed key material. Keep it out of diagnostics.
-    fs::read_to_string(path).map(Zeroizing::new).map_err(|_| {
-        anyhow::anyhow!(
-            "В переменной {name} укажите закрытый ключ или путь к доступному файлу ключа."
-        )
-    })
+    read_secret(project, &path)
+        .map(Zeroizing::new)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "В переменной {name} укажите закрытый ключ или путь к доступному файлу ключа."
+            )
+        })
 }
 
 pub enum Material {
-    Standalone(Box<SigningKey>),
+    Ed25519(Box<SigningKey>),
     Tauri {
         encoded: Zeroizing<String>,
         password: Zeroizing<String>,
@@ -114,7 +125,7 @@ impl Material {
                 .unwrap_or_default(),
         );
         match project.config.profile {
-            Profile::Standalone => {
+            Profile::Standalone | Profile::NativeDesktop => {
                 let key = if value.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----") {
                     SigningKey::from_pkcs8_encrypted_pem(&value, password.as_bytes())
                 } else {
@@ -130,7 +141,7 @@ impl Material {
                     key.verifying_key() == trusted,
                     "Закрытый ключ не соответствует публичному ключу приложения"
                 );
-                Ok(Self::Standalone(Box::new(key)))
+                Ok(Self::Ed25519(Box::new(key)))
             }
             Profile::Tauri => {
                 let decoded = Zeroizing::new(
@@ -214,19 +225,34 @@ pub fn sign_jws(
     artifact: &Artifact,
     key: &SigningKey,
 ) -> Result<String> {
+    let compact = sign_compact(
+        project,
+        "releases-standalone+jws",
+        &payload(project, version, artifact),
+        key,
+    )?;
+    Ok(format!("{compact}\n"))
+}
+
+pub fn sign_compact(
+    project: &Project,
+    typ: &str,
+    value: &impl Serialize,
+    key: &SigningKey,
+) -> Result<String> {
     let (_, kid) = jwk(project)?;
     let header = Header {
         alg: "EdDSA".into(),
-        typ: "releases-standalone+jws".into(),
+        typ: typ.into(),
         kid,
     };
     let input = format!(
         "{}.{}",
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?),
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload(project, version, artifact))?)
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(value)?)
     );
     Ok(format!(
-        "{input}.{}\n",
+        "{input}.{}",
         URL_SAFE_NO_PAD.encode(key.sign(input.as_bytes()).to_bytes())
     ))
 }
@@ -238,7 +264,22 @@ pub fn verify_jws(
     compact: &str,
 ) -> Result<()> {
     ensure!(compact.len() <= 4096, "JWS превышает 4096 байт");
-    let parts: Vec<_> = compact.trim().split('.').collect();
+    verify_compact(
+        project,
+        "releases-standalone+jws",
+        &payload(project, version, artifact),
+        compact.trim(),
+    )
+}
+
+pub fn verify_compact<T: serde::de::DeserializeOwned + PartialEq>(
+    project: &Project,
+    typ: &str,
+    expected: &T,
+    compact: &str,
+) -> Result<()> {
+    ensure!(compact.len() <= 4096, "JWS превышает 4096 байт");
+    let parts: Vec<_> = compact.split('.').collect();
     ensure!(parts.len() == 3, "Ожидается JWS Compact");
     let mut decoded = Vec::new();
     for part in &parts {
@@ -255,14 +296,14 @@ pub fn verify_jws(
         header
             == Header {
                 alg: "EdDSA".into(),
-                typ: "releases-standalone+jws".into(),
+                typ: typ.into(),
                 kid
             },
         "Неверные заголовок или kid JWS"
     );
-    let actual: Payload = serde_json::from_slice(&decoded[1])?;
+    let actual: T = serde_json::from_slice(&decoded[1])?;
     ensure!(
-        actual == payload(project, version, artifact),
+        &actual == expected,
         "JWS не соответствует продукту, версии, платформе, размеру или SHA-256"
     );
     let signature = Signature::from_slice(&decoded[2])?;

@@ -15,6 +15,7 @@ use std::{
 pub enum Profile {
     Standalone,
     Tauri,
+    NativeDesktop,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -39,10 +40,14 @@ impl Target {
                 }
             }
             (Profile::Tauri, "linux", "x86_64") => "x86_64-unknown-linux-gnu",
-            (Profile::Tauri, "windows", "x86_64") => "x86_64-pc-windows-msvc",
+            (Profile::Tauri | Profile::NativeDesktop, "windows", "x86_64") => {
+                "x86_64-pc-windows-msvc"
+            }
             (_, "macos", "aarch64") => "aarch64-apple-darwin",
             (_, "macos", "x86_64") => "x86_64-apple-darwin",
-            (Profile::Tauri, "macos", "universal") => "universal-apple-darwin",
+            (Profile::Tauri | Profile::NativeDesktop, "macos", "universal") => {
+                "universal-apple-darwin"
+            }
             _ => unreachable!("configuration validates targets"),
         }
     }
@@ -53,8 +58,8 @@ impl Target {
             &self.os
         }
     }
-    pub fn update_targets(&self) -> Vec<String> {
-        if self.arch == "universal" {
+    pub fn update_targets(&self, profile: &Profile) -> Vec<String> {
+        if self.arch == "universal" && *profile == Profile::Tauri {
             vec!["darwin-aarch64".into(), "darwin-x86_64".into()]
         } else {
             vec![format!("{}-{}", self.protocol_os(), self.arch)]
@@ -82,6 +87,8 @@ pub struct Config {
     pub tauri: Option<Tauri>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle: Option<Bundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<crate::native::Native>,
     pub signing: Signing,
 }
 
@@ -195,7 +202,7 @@ fn docker_rust() -> String {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Signing {
-    /// Standalone identity JSON with product_id and a pinned Ed25519 public key.
+    /// Standalone/native identity JSON with product_id and a pinned Ed25519 public key.
     pub identity: Option<PathBuf>,
     pub private_key_env: String,
     pub private_key_file: Option<PathBuf>,
@@ -267,6 +274,10 @@ impl Config {
             );
         }
         relative(&self.app)?;
+        ensure!(
+            self.native.is_none() || self.profile == Profile::NativeDesktop,
+            "[native] требует profile = \"native-desktop\""
+        );
         if let Some(bundle) = &self.bundle {
             ensure!(
                 self.profile == Profile::Standalone,
@@ -316,7 +327,9 @@ impl Config {
                 t.os
             );
             let supported = match t.os.as_str() {
-                "linux" | "windows" => t.arch == "x86_64",
+                "linux" => self.profile != Profile::NativeDesktop && t.arch == "x86_64",
+                "windows" => t.arch == "x86_64",
+                "macos" if self.profile == Profile::NativeDesktop => t.arch == "universal",
                 "macos" => {
                     ["aarch64", "x86_64"].contains(&t.arch.as_str())
                         || self.profile == Profile::Tauri && t.arch == "universal"
@@ -326,6 +339,25 @@ impl Config {
             ensure!(supported, "Неподдерживаемая цель: {}-{}", t.os, t.arch);
         }
         match self.profile {
+            Profile::NativeDesktop => {
+                ensure!(
+                    self.frontend.is_none()
+                        && self.tauri.is_none()
+                        && self.rust.is_none()
+                        && self.bundle.is_none(),
+                    "native-desktop несовместим с [frontend], [tauri], [rust] и [bundle]"
+                );
+                relative(
+                    self.signing
+                        .identity
+                        .as_deref()
+                        .context("Для native-desktop требуется signing.identity")?,
+                )?;
+                self.native
+                    .as_ref()
+                    .context("Для native-desktop требуется [native]")?
+                    .validate(&self.targets)?;
+            }
             Profile::Standalone => {
                 let r = self
                     .rust
@@ -602,9 +634,26 @@ impl Project {
             overrides["app"] = serde_json::to_value(parent)?;
         }
         // Keep fingerprints of existing complete configurations compatible with saved releases.
-        let explicit = bytes
-            .as_ref()
-            .and_then(|_| serde_json::from_value::<Config>(overrides.clone()).ok());
+        let explicit = if overrides.get("native").is_some()
+            || overrides["profile"] == "native-desktop"
+        {
+            // A native profile is never inferred, even for an executable Cargo package.
+            ensure!(
+                overrides["profile"] == "native-desktop",
+                "[native] требует profile = \"native-desktop\""
+            );
+            // Decode TOML directly so a malformed nested setting points at its line.
+            let mut config: Config = toml::from_str(text)
+                .with_context(|| format!("Неверный профиль native-desktop в {}", path.display()))?;
+            if let Some(app) = overrides["app"].as_str() {
+                config.app = app.into();
+            }
+            Some(config)
+        } else {
+            bytes
+                .as_ref()
+                .and_then(|_| serde_json::from_value::<Config>(overrides.clone()).ok())
+        };
         let inferred = explicit.is_none();
         let config = match explicit {
             Some(config) => config,
@@ -638,8 +687,11 @@ impl Project {
                 bundle.script.display()
             );
         }
+        if let Some(native) = &config.native {
+            native.validate_paths(&canonical_root, &config, settings_path)?;
+        }
         let (identity, base_version) = match config.profile {
-            Profile::Standalone => {
+            Profile::Standalone | Profile::NativeDesktop => {
                 let identity: Value = serde_json::from_slice(&fs::read(
                     root.join(config.signing.identity.as_ref().unwrap()),
                 )?)?;
@@ -691,7 +743,7 @@ impl Project {
         }
         hash.update(serde_json::to_vec(&identity)?);
         let fingerprint = format!("{:x}", hash.finalize());
-        Ok(Self {
+        let project = Self {
             root,
             config_path,
             discovery_dir,
@@ -702,7 +754,11 @@ impl Project {
             identity,
             base_version,
             fingerprint,
-        })
+        };
+        if project.config.native.is_some() {
+            crate::signing::jwk(&project)?;
+        }
+        Ok(project)
     }
 
     pub fn excluded(&self, path: &Path) -> bool {
@@ -711,7 +767,9 @@ impl Project {
 
     pub fn identifier(&self) -> &str {
         match self.config.profile {
-            Profile::Standalone => self.identity["product_id"].as_str().unwrap(),
+            Profile::Standalone | Profile::NativeDesktop => {
+                self.identity["product_id"].as_str().unwrap()
+            }
             Profile::Tauri => self.identity["identifier"].as_str().unwrap(),
         }
     }

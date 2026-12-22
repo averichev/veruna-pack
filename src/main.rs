@@ -4,6 +4,7 @@ mod config;
 mod discovery;
 mod git;
 mod inspect;
+mod native;
 mod node;
 mod plan;
 mod process;
@@ -38,7 +39,11 @@ enum Action {
         json: bool,
     },
     /// Build, verify and atomically save the release, then finish its Git tag.
-    Build,
+    Build {
+        /// Каталог stage.json и payload из доверенной Windows-сборки native-desktop.
+        #[arg(long, value_name = "DIR")]
+        windows_stage: Option<PathBuf>,
+    },
     /// Verify an existing release using the application's pinned public key.
     Verify { directory: PathBuf },
 }
@@ -68,7 +73,11 @@ fn run() -> Result<()> {
                 print!("{}", plan.display());
             }
         }
-        Action::Build => transaction::build(&mut project, args.platform.is_none())?,
+        Action::Build { windows_stage } => transaction::build(
+            &mut project,
+            args.platform.is_none(),
+            windows_stage.as_deref(),
+        )?,
         Action::Verify { directory } => {
             let mut plan = plan::calculate(&project)?;
             if args.platform.is_none()

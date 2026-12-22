@@ -20,12 +20,16 @@ pub fn run(
     output: &Path,
     cache: &Path,
     material: &Material,
+    windows_stage: Option<&Path>,
 ) -> Result<()> {
     ensure!(
         cfg!(target_os = "macos"),
         "Полный выпуск требует сборочный Mac с Apple SDK"
     );
     open_file_limit()?;
+    if let Some(native) = &project.config.native {
+        return crate::native::build(project, native, plan, output, cache, windows_stage);
+    }
     let node = node::resolve(project)?;
     preflight(project, output.parent().unwrap())?;
     let version = plan.version.as_ref().unwrap().to_string();
@@ -46,6 +50,7 @@ pub fn run(
     }
     fs::create_dir_all(cache)?;
     match project.config.profile {
+        Profile::NativeDesktop => anyhow::bail!("Отсутствует [native]"),
         Profile::Standalone => standalone(project, &version, output, cache, node.as_ref()),
         Profile::Tauri => tauri(
             project,
@@ -96,6 +101,7 @@ fn open_file_limit() -> Result<()> {
 fn preflight(project: &Project, work: &Path) -> Result<()> {
     check(project, "xcrun", &["--sdk", "macosx", "--show-sdk-path"])?;
     let toolchain = match project.config.profile {
+        Profile::NativeDesktop => anyhow::bail!("Для native-desktop используется проверка vpk"),
         Profile::Standalone => &project.config.rust.as_ref().unwrap().toolchain,
         Profile::Tauri => &project.config.tauri.as_ref().unwrap().toolchain,
     };
@@ -120,6 +126,7 @@ fn preflight(project: &Project, work: &Path) -> Result<()> {
     }
     let includes = |os: &str| project.targets().iter().any(|target| target.os == os);
     match project.config.profile {
+        Profile::NativeDesktop => (),
         Profile::Standalone => {
             if includes("linux") {
                 check(project, "zig", &["version"])?;

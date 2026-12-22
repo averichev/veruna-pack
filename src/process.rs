@@ -17,6 +17,9 @@ pub fn command(project: &Project, program: impl AsRef<std::ffi::OsStr>, cwd: &Pa
         "CARGO_BUILD_RUSTC",
         "RUSTC_WRAPPER",
         "RUSTC_WORKSPACE_WRAPPER",
+        "VERUNA_TARGET",
+        "VERUNA_RELEASE_VERSION",
+        "VERUNA_OUTPUT_DIR",
         "TAURI_SIGNING_PRIVATE_KEY",
         "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
         "GIT_DIR",
@@ -28,10 +31,13 @@ pub fn command(project: &Project, program: impl AsRef<std::ffi::OsStr>, cwd: &Pa
     // Build scripts inherit neither the selected publisher key nor keys from other
     // projects using the default signing environment convention.
     for (name, _) in std::env::vars_os() {
-        if name
-            .to_str()
-            .is_some_and(|s| s.ends_with("_SIGNING_KEY") || s.ends_with("_KEY_PASSPHRASE"))
-        {
+        if name.to_str().is_some_and(|s| {
+            s.as_bytes()
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"VPK_"))
+                || s.ends_with("_SIGNING_KEY")
+                || s.ends_with("_KEY_PASSPHRASE")
+        }) {
             cmd.env_remove(name);
         }
     }

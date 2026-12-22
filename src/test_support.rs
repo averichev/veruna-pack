@@ -175,7 +175,7 @@ fn jws_rejects_wrong_key_even_with_trusted_kid_and_correct_hashes() {
     let plan = crate::plan::calculate(&p).unwrap();
     let output = f.temp.path().join("bundle");
     fs::create_dir(&output).unwrap();
-    let wrong = Material::Standalone(Box::new(SigningKey::from_bytes(&[9; 32])));
+    let wrong = Material::Ed25519(Box::new(SigningKey::from_bytes(&[9; 32])));
     fake_build(&p, &plan, &output, &output, &wrong).unwrap();
     artifacts::finish(&p, &plan, &output, &wrong).unwrap();
     assert!(

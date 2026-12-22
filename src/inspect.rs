@@ -150,6 +150,13 @@ fn target(spec: &Spec) -> Target {
 pub fn verify(project: &Project, plan: &Plan, directory: &Path, spec: &Spec) -> Result<()> {
     let file = directory.join(&spec.name);
     let version = plan.version.as_ref().unwrap().to_string();
+    if let Some(native) = &project.config.native {
+        // Verify the three related artifacts as a pair of files and one signature.
+        if spec.roles == ["installer"] {
+            crate::native::verify(project, native, plan, directory, &target(spec))?;
+        }
+        return Ok(());
+    }
     if spec.roles == ["archive"] {
         return verify_tar_gz(&file);
     }

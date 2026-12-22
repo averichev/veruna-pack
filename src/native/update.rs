@@ -1,0 +1,146 @@
+use super::{Native, package, read_limited};
+use crate::{
+    artifacts,
+    config::{Project, Target},
+    plan::Plan,
+    signing,
+};
+use anyhow::Result;
+use ed25519_dalek::SigningKey;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+const TYPE: &str = "veruna-native-update+jws";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    jws: String,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+struct Payload {
+    schema_version: u8,
+    product_id: String,
+    slug: String,
+    pack_id: String,
+    version: String,
+    source_commit: String,
+    target: String,
+    channel: String,
+    package: File,
+    installer: File,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+struct File {
+    file_name: String,
+    size_bytes: u64,
+    sha256: String,
+}
+
+fn payload(
+    project: &Project,
+    native: &Native,
+    plan: &Plan,
+    directory: &Path,
+    target: &Target,
+) -> Result<(Payload, String)> {
+    let version = plan.version.as_ref().unwrap().to_string();
+    let names = native.names(project, &version, target);
+    let measure = |file_name: String| -> Result<File> {
+        let (size_bytes, sha256) = artifacts::digest(&directory.join(&file_name))?;
+        Ok(File {
+            file_name,
+            size_bytes,
+            sha256,
+        })
+    };
+    Ok((
+        Payload {
+            schema_version: 1,
+            product_id: project.identifier().into(),
+            slug: project.config.slug.clone(),
+            pack_id: native.pack_id.clone(),
+            version,
+            source_commit: plan.source_commit.clone(),
+            target: format!("{}-{}", target.protocol_os(), target.arch),
+            channel: native.channel(target).to_owned(),
+            package: measure(names.package)?,
+            installer: measure(names.installer)?,
+        },
+        names.update,
+    ))
+}
+
+pub fn sign(
+    project: &Project,
+    native: &Native,
+    plan: &Plan,
+    directory: &Path,
+    key: &SigningKey,
+) -> Result<()> {
+    for target in project.targets() {
+        let (data, name) = payload(project, native, plan, directory, target)?;
+        let jws = signing::sign_compact(project, TYPE, &data, key)?;
+        artifacts::write_json(&directory.join(name), &Envelope { jws })?;
+    }
+    Ok(())
+}
+
+pub fn verify(
+    project: &Project,
+    native: &Native,
+    plan: &Plan,
+    directory: &Path,
+    target: &Target,
+) -> Result<()> {
+    let (data, name) = payload(project, native, plan, directory, target)?;
+    let envelope: Envelope = serde_json::from_slice(&read_limited(&directory.join(name), 8192)?)?;
+    // Authenticate the bytes before asking any system tool to decode the installer.
+    signing::verify_compact(project, TYPE, &data, &envelope.jws)?;
+    package::verify(
+        project,
+        native,
+        target,
+        &data.version,
+        &directory.join(data.package.file_name),
+        &directory.join(data.installer.file_name),
+    )
+}
+
+#[test]
+fn golden_update_matches_an_independent_openssl_signature() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde_json::Value;
+    let project = super::tests::fixture("0.2.0").discover()?;
+    let vector: Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/native-update.json"))?;
+    assert_eq!(
+        project.identity["updates"]["public_key"],
+        vector["public_key"]
+    );
+    let update: Envelope = serde_json::from_value(vector["update"].clone())?;
+    let data: Payload = serde_json::from_value(vector["payload"].clone())?;
+    let header = URL_SAFE_NO_PAD.decode(update.jws.split('.').next().unwrap())?;
+    assert_eq!(serde_json::from_slice::<Value>(&header)?, vector["header"]);
+    signing::verify_compact(&project, TYPE, &data, &update.jws)?;
+    let key = SigningKey::from_bytes(&[7; 32]);
+    assert_eq!(
+        signing::sign_compact(&project, TYPE, &data, &key)?,
+        update.jws
+    );
+    for incorrect in [
+        signing::sign_compact(&project, "releases-standalone+jws", &data, &key)?,
+        signing::sign_compact(&project, TYPE, &data, &SigningKey::from_bytes(&[1; 32]))?,
+    ] {
+        assert!(signing::verify_compact(&project, TYPE, &data, &incorrect).is_err());
+    }
+    let mut other: Payload = serde_json::from_value(vector["payload"].clone())?;
+    other.product_id = "ec08b95c-a062-4d85-b309-8a7a3d138391".into();
+    let wrong = signing::sign_compact(&project, TYPE, &other, &key)?;
+    assert!(signing::verify_compact(&project, TYPE, &data, &wrong).is_err());
+    Ok(())
+}

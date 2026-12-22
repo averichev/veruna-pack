@@ -311,3 +311,84 @@ toolchain при Homebrew Rust в PATH и проверки выпуска по �
 Команда `verify` проверила готовый комплект. Список файлов совпал с `plan --json`, контрольные суммы совпали с `SHA256SUMS`. AppImage запустился в Linux amd64 под эмуляцией в режиме `--appimage-extract-and-run`.
 
 Отдельный Linux-выпуск, собранный CLI 0.1.0 с DEB и его подписью, прошёл `verify` и повторный `build` в CLI 0.2.0.
+
+## Native Desktop и Velopack для Фывы
+
+22 декабря 2026 года на Apple Silicon проверен профиль `native-desktop`.
+Добавлены явный профиль, импорт каталога Windows, упаковка обеих целей,
+локальная проверка установщиков, nupkg и Ed25519 JWS. Ключ проверки
+берётся из публичной идентичности проекта. Файловые блокировки явно
+освобождаются при выходе из критических секций, включая обработку ошибок.
+
+Снимок Фывы `93279321b8d99cbe37b4dc1996b1576600ee110d` распакован в новый
+Git-репозиторий. После добавления тестовых `release.toml` и `release/identity.json`
+команда `veruna-pack plan --platform all --json` вернула следующий результат.
+
+```json
+{
+  "test_only": true,
+  "source_commit": "a063d8817696e45d96ede2579920242e94091fd4",
+  "previous_tag": null,
+  "tag": "v0.2.1",
+  "version": "0.2.1",
+  "release_dir": "releases/0.2.1",
+  "bump": "patch",
+  "platforms": [
+    "macos-universal",
+    "windows-x86_64"
+  ],
+  "files": [
+    "CHANGELOG.md",
+    "Fyva-0.2.1-osx-universal-full.nupkg",
+    "Fyva-0.2.1-win-x64-full.nupkg",
+    "Fyva-osx-universal-Setup.pkg",
+    "Fyva-win-x64-Setup.exe",
+    "SHA256SUMS",
+    "fyva-0.2.1-macos-universal-update.json",
+    "fyva-0.2.1-windows-x86_64-update.json",
+    "release.json"
+  ],
+  "changelog": "# Версия 0.2.1\n\n## Исправления\n\n- Добавлены настройки тестовой сборки\n"
+}
+```
+
+### Результаты по платформам
+
+| Проверка | Результат |
+| --- | --- |
+| Фыва на macOS, настоящий `vpk 1.2.161` | `build --platform macos` и `verify` прошли. Проверены оба среза x86_64 и arm64, версии `0.2.1`, `local.fyva.Fyva`, `LSUIElement=true`, подпись ad hoc итоговой .app из pkg и JWS. |
+| Windows на Mac, настоящий `vpk 1.2.161` | `[win] pack` и `verify` прошли на синтетическом PE x64 GUI с ресурсом VERSIONINFO. Отдельный тест `real_vpk_with_test_binaries` проверил все девять файлов с этим PE и тестовым приложением Mac. |
+| Windows x64 MSVC, Фыва | Нет нативной Windows-сборки из этого коммита. Синтаксис PowerShell проверен парсером. Запуск `start-windows.cmd --stage` и общий выпуск Фывы с настоящим Windows EXE остаются непроверенными. |
+| Заменитель `vpk` | Сквозной тест CLI проверил версии `0.2.1` и `0.2.2` с общим кэшем, фильтрацию целей, ровно 6 и 9 файлов, очистку окружения, откат до финализации и восстановление тега без ключа, упаковщика и Windows-входа. |
+
+Фактические файлы Фывы в `releases/0.2.1-macos-universal/` перечислены ниже.
+
+```text
+CHANGELOG.md
+Fyva-0.2.1-osx-universal-full.nupkg
+Fyva-osx-universal-Setup.pkg
+SHA256SUMS
+fyva-0.2.1-macos-universal-update.json
+release.json
+```
+
+В новом клоне из `fyva.bundle` вывод `plan --platform all --json` совпал
+с передаваемым `plan.json` побайтно. Проверка готового каталога из клона
+прошла с публичным ключом из Git.
+
+Повторные `verify` и `build` прошли после удаления тестового ключа с
+`PATH=/usr/bin:/bin:/usr/sbin:/sbin`. Аннотированный тег `v0.2.1`
+и `SHA256SUMS` остались прежними. Проверка `shasum -a 256 -c SHA256SUMS`
+подтвердила все пять записей. SHA-256 самого файла `SHA256SUMS` равен
+`e46d8ee39e2359cd91331fa8ce42f343d292c2a5cca1dfe7accdd9d98ceda181`.
+
+Прошли `cargo fmt --all -- --check`, `cargo test --locked` (71 модульный
+и один сквозной тест), `cargo clippy --locked --all-targets -- -D warnings`
+и `git diff --check`. Отдельно прошёл `cargo test --locked --test native -- --ignored`.
+Проверены отказы при неверном SHA коммита, версии, архитектуре, повреждении
+PE, ошибках индекса, опасных путях и дублях ZIP, замене пакета или установщика
+с пересчётом контрольных сумм, чужой подписи и перестановке JSON.
+Регрессионные тесты standalone и Tauri прошли.
+
+[Повторить сборку и обмен с Windows](../README.md#тестовый-профиль-native-desktop-для-фывы).
+Установщики не запускались. Публикации и тегов в рабочих репозиториях не было.

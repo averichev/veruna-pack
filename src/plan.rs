@@ -15,6 +15,8 @@ use std::{
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Plan {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test_only: bool,
     pub source_commit: String,
     pub previous_tag: Option<String>,
     pub tag: Option<String>,
@@ -212,6 +214,16 @@ pub fn calculate(project: &Project) -> Result<Plan> {
         let (version, bump) = next_version(&project.root, base, impact)?;
         (Some(version), Some(bump))
     };
+    if project.config.native.is_some()
+        && let Some(v) = &version
+    {
+        ensure!(
+            [v.major, v.minor, v.patch]
+                .into_iter()
+                .all(|n| n <= u16::MAX as u64),
+            "Версия native-desktop {v}: каждое число X.Y.Z должно быть от 0 до 65535"
+        );
+    }
     let tag = version.as_ref().map(|v| format!("v{v}"));
     let mut changelog = String::new();
     if let Some(version) = &version {
@@ -226,6 +238,7 @@ pub fn calculate(project: &Project) -> Result<Plan> {
         }
     }
     let mut plan = Plan {
+        test_only: project.config.native.is_some(),
         source_commit: sha,
         previous_tag: previous.map(|(_, t, _)| t.clone()),
         tag,
@@ -260,6 +273,10 @@ impl Plan {
             self.source_commit,
             self.previous_tag.as_deref().unwrap_or("нет")
         );
+        if self.test_only {
+            output
+                .push_str("Тестовый комплект native-desktop. Не устанавливать и не публиковать.\n");
+        }
         if let Some(version) = &self.version {
             output.push_str(&format!(
                 "Версия: {version}\nБудущий тег: {}\nПлатформы: {}\nФайлы:\n",

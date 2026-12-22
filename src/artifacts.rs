@@ -39,6 +39,8 @@ impl std::ops::Deref for Artifact {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test_only: bool,
     pub schema_version: u8,
     pub application: String,
     pub identifier: String,
@@ -118,7 +120,7 @@ fn release_specs(project: &Project, plan: &Plan, legacy_deb_updater: bool) -> Ve
                 os: target.os.clone(),
                 protocol_os: target.protocol_os().into(),
                 arch: target.arch.clone(),
-                update_targets: target.update_targets(),
+                update_targets: target.update_targets(&project.config.profile),
                 roles: roles.iter().map(|s| (*s).into()).collect(),
                 name,
                 signature: signature.clone(),
@@ -134,6 +136,17 @@ fn release_specs(project: &Project, plan: &Plan, legacy_deb_updater: bool) -> Ve
             }
         };
         match (&project.config.profile, target.os.as_str()) {
+            (Profile::NativeDesktop, _) => {
+                let names = project
+                    .config
+                    .native
+                    .as_ref()
+                    .unwrap()
+                    .names(project, &version, target);
+                add(names.installer, &["installer"], false);
+                add(names.package, &["archive"], false);
+                add(names.update, &["archive"], false);
+            }
             (Profile::Standalone, _) => {
                 add(
                     standalone_name(project, &version, target),
@@ -231,7 +244,10 @@ pub fn finish(
     material: &signing::Material,
 ) -> Result<()> {
     let specs = specs(project, plan);
-    if let signing::Material::Standalone(key) = material {
+    if let signing::Material::Ed25519(key) = material {
+        if let Some(native) = &project.config.native {
+            crate::native::sign(project, native, plan, directory, key)?;
+        }
         for spec in specs.iter().filter(|s| s.signature.is_some()) {
             let artifact = record(directory, spec.clone())?;
             fs::write(
@@ -250,6 +266,7 @@ pub fn finish(
         .map(|spec| record(directory, spec))
         .collect::<Result<_>>()?;
     let manifest = Manifest {
+        test_only: plan.test_only,
         schema_version: 1,
         application: project.config.slug.clone(),
         identifier: project.identifier().into(),
@@ -263,7 +280,18 @@ pub fn finish(
         artifacts,
     };
     fs::write(directory.join("CHANGELOG.md"), &plan.changelog)?;
-    write_json(&directory.join("release.json"), &manifest)?;
+    let path = directory.join("release.json");
+    if manifest.profile == Profile::NativeDesktop {
+        // The native update JSON carries the JWS. Keep the legacy manifest
+        // serialization (including null detached signatures) unchanged.
+        let mut json = serde_json::to_value(&manifest)?;
+        for entry in json["artifacts"].as_array_mut().unwrap() {
+            entry.as_object_mut().unwrap().remove("signature");
+        }
+        write_json(&path, &json)?;
+    } else {
+        write_json(&path, &manifest)?;
+    }
     fs::write(directory.join("SHA256SUMS"), sums(directory, &plan.files)?)?;
     Ok(())
 }
@@ -359,6 +387,10 @@ pub fn verify_using(
         plan.source_commit
     );
     let (manifest, _) = saved?;
+    ensure!(
+        manifest.test_only == plan.test_only,
+        "Неверная отметка test_only"
+    );
     let differences = metadata_differences(
         serde_json::json!({
             "schema_version": 1,
@@ -408,6 +440,9 @@ pub fn verify_using(
             let signature = fs::read_to_string(&signature_path)
                 .with_context(|| format!("Не удалось прочитать {}", signature_path.display()))?;
             match project.config.profile {
+                Profile::NativeDesktop => {
+                    anyhow::bail!("Для native-desktop ожидается подписанный JSON")
+                }
                 Profile::Standalone => {
                     signing::verify_jws(project, &manifest.version, artifact, &signature)
                 }

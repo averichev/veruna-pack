@@ -12,13 +12,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub fn build(project: &mut Project, ask_platform: bool) -> Result<()> {
+pub fn build(
+    project: &mut Project,
+    ask_platform: bool,
+    windows_stage: Option<&Path>,
+) -> Result<()> {
+    ensure!(
+        windows_stage.is_none() || project.config.native.is_some(),
+        "--windows-stage поддерживается только в native-desktop"
+    );
     eprintln!(
         "veruna-pack: приложение {} ({})",
         project.config.slug,
         project.config.app.display()
     );
-    execute(project, ask_platform, profiles::run, artifacts::verify)
+    execute(
+        project,
+        ask_platform,
+        |snapshot, plan, output, cache, material| {
+            profiles::run(snapshot, plan, output, cache, material, windows_stage)
+        },
+        artifacts::verify,
+    )
 }
 
 fn open_lock(path: &Path) -> Result<File> {
@@ -31,9 +46,25 @@ fn open_lock(path: &Path) -> Result<File> {
         .with_context(|| format!("Не удалось открыть файл блокировки {}", path.display()))
 }
 
-fn require_lock(result: Result<(), TryLockError>, busy: impl Display) -> Result<()> {
-    match result {
-        Ok(()) => Ok(()),
+// A concurrently spawning child can briefly hold a copy of the descriptor
+// until exec. Explicitly unlock at the end of each critical section instead
+// of relying on the last copy of the file being closed.
+struct HeldLock(File);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn require_lock(
+    path: &Path,
+    acquire: fn(&File) -> Result<(), TryLockError>,
+    busy: impl Display,
+) -> Result<HeldLock> {
+    let file = open_lock(path)?;
+    match acquire(&file) {
+        Ok(()) => Ok(HeldLock(file)),
         Err(TryLockError::WouldBlock) => anyhow::bail!("{busy}"),
         Err(TryLockError::Error(error)) => Err(error).context("Не удалось установить блокировку"),
     }
@@ -125,9 +156,9 @@ fn execute(
 ) -> Result<()> {
     let common = git::common_dir(&project.root)?;
     // Older CLIs take this lock exclusively for the whole build.
-    let legacy = open_lock(&common.join("veruna-pack.lock"))?;
-    require_lock(
-        legacy.try_lock_shared(),
+    let _legacy = require_lock(
+        &common.join("veruna-pack.lock"),
+        File::try_lock_shared,
         "В этом Git-репозитории уже запущен veruna-pack build предыдущей версии. Дождитесь его завершения.",
     )?;
     let (scope, description) = match project.release_layout() {
@@ -138,9 +169,9 @@ fn execute(
     let locks = common.join("veruna-pack-locks");
     let scope_dir = locks.join(&scope);
     fs::create_dir_all(&scope_dir)?;
-    let build_lock = open_lock(&scope_dir.join("build.lock"))?;
-    require_lock(
-        build_lock.try_lock(),
+    let _build = require_lock(
+        &scope_dir.join("build.lock"),
+        File::try_lock,
         format_args!("Для {description} уже запущен veruna-pack build"),
     )?;
 
@@ -148,6 +179,7 @@ fn execute(
     let mut plan = {
         let lock = open_lock(&publication)?;
         lock.lock_shared()?;
+        let _held = HeldLock(lock);
         plan::calculate(project)?
     };
     if plan.version.is_none() {
@@ -241,6 +273,7 @@ fn finalize(
     // Recheck the plan, publish the directory and set the shared tag as one critical section.
     let lock = open_lock(publication)?;
     lock.lock()?;
+    let _held = HeldLock(lock);
     unchanged(project, plan)?;
     if let Some(staged) = staged {
         ensure!(
@@ -700,7 +733,7 @@ mod tests {
                 )
             });
             let first_cache = first_cache.recv_timeout(timeout)?;
-            let busy = build(&mut duplicate, false).unwrap_err();
+            let busy = build(&mut duplicate, false, None).unwrap_err();
             assert!(
                 busy.to_string().contains("Для группы batch уже запущен"),
                 "{busy:#}"
@@ -803,7 +836,7 @@ mod tests {
         let p = f.project();
         let result = execute(&p, fake_build, |project, plan, output| {
             let wrong =
-                Material::Standalone(Box::new(ed25519_dalek::SigningKey::from_bytes(&[9; 32])));
+                Material::Ed25519(Box::new(ed25519_dalek::SigningKey::from_bytes(&[9; 32])));
             artifacts::finish(project, plan, output, &wrong)?;
             verify_transaction(project, plan, output)
         });
@@ -1177,7 +1210,7 @@ mod tests {
         let legacy = open_lock(&git::common_dir(&f.root)?.join("veruna-pack.lock"))?;
         legacy.try_lock()?;
         assert!(
-            build(&mut p, true)
+            build(&mut p, true, None)
                 .unwrap_err()
                 .to_string()
                 .contains("предыдущей версии")

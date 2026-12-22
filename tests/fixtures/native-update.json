@@ -1,0 +1,35 @@
+{
+  "public_key": {
+    "crv": "Ed25519",
+    "kty": "OKP",
+    "x": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw"
+  },
+  "header": {
+    "alg": "EdDSA",
+    "typ": "veruna-native-update+jws",
+    "kid": "--6IM5l0OosLj9yWskISYhUA3n_3CURQkmrYMSha_ck"
+  },
+  "payload": {
+    "schema_version": 1,
+    "product_id": "b54ca4c7-e588-4844-b7bb-6ae05e59634d",
+    "slug": "fyva",
+    "pack_id": "Fyva",
+    "version": "0.2.1",
+    "source_commit": "0123456789abcdef0123456789abcdef01234567",
+    "target": "darwin-universal",
+    "channel": "osx-universal",
+    "package": {
+      "file_name": "Fyva-0.2.1-osx-universal-full.nupkg",
+      "size_bytes": 12,
+      "sha256": "e6a39ba1c067edf949f7e2906b801d919d1f36f4fd52987d149303e5f11a8607"
+    },
+    "installer": {
+      "file_name": "Fyva-osx-universal-Setup.pkg",
+      "size_bytes": 14,
+      "sha256": "6b9fdebf5b00e422a7d3cc227559c4682b8ef3a23ec2b1a65d0dc90860131f87"
+    }
+  },
+  "update": {
+    "jws": "eyJhbGciOiJFZERTQSIsInR5cCI6InZlcnVuYS1uYXRpdmUtdXBkYXRlK2p3cyIsImtpZCI6Ii0tNklNNWwwT29zTGo5eVdza0lTWWhVQTNuXzNDVVJRa21yWU1TaGFfY2sifQ.eyJzY2hlbWFfdmVyc2lvbiI6MSwicHJvZHVjdF9pZCI6ImI1NGNhNGM3LWU1ODgtNDg0NC1iN2JiLTZhZTA1ZTU5NjM0ZCIsInNsdWciOiJmeXZhIiwicGFja19pZCI6IkZ5dmEiLCJ2ZXJzaW9uIjoiMC4yLjEiLCJzb3VyY2VfY29tbWl0IjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyIsInRhcmdldCI6ImRhcndpbi11bml2ZXJzYWwiLCJjaGFubmVsIjoib3N4LXVuaXZlcnNhbCIsInBhY2thZ2UiOnsiZmlsZV9uYW1lIjoiRnl2YS0wLjIuMS1vc3gtdW5pdmVyc2FsLWZ1bGwubnVwa2ciLCJzaXplX2J5dGVzIjoxMiwic2hhMjU2IjoiZTZhMzliYTFjMDY3ZWRmOTQ5ZjdlMjkwNmI4MDFkOTE5ZDFmMzZmNGZkNTI5ODdkMTQ5MzAzZTVmMTFhODYwNyJ9LCJpbnN0YWxsZXIiOnsiZmlsZV9uYW1lIjoiRnl2YS1vc3gtdW5pdmVyc2FsLVNldHVwLnBrZyIsInNpemVfYnl0ZXMiOjE0LCJzaGEyNTYiOiI2YjlmZGViZjViMDBlNDIyYTdkM2NjMjI3NTU5YzQ2ODJiOGVmM2EyM2VjMmIxYTY1ZDBkYzkwODYwMTMxZjg3In19.u1lqL_C0_G34pz75HdNOncLFtyxwkVTzPDdgExK5b7IZk7duD1m_KG5K1pGCadObyET5H17rGb0vGEbFAGh3Dg"
+  }
+}
