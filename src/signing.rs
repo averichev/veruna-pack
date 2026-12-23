@@ -17,6 +17,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "macos")]
+mod keychain;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Jwk {
@@ -114,6 +117,10 @@ pub enum Material {
 
 impl Material {
     pub fn load(project: &Project) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        if let Some(key) = keychain::load(project)? {
+            return Ok(key);
+        }
         let value = secret(project)?;
         let password = Zeroizing::new(
             project
@@ -124,6 +131,14 @@ impl Material {
                 .and_then(|name| env::var(name).ok())
                 .unwrap_or_default(),
         );
+        Self::decode(project, value, password)
+    }
+
+    fn decode(
+        project: &Project,
+        value: Zeroizing<String>,
+        password: Zeroizing<String>,
+    ) -> Result<Self> {
         match project.config.profile {
             Profile::Standalone | Profile::NativeDesktop => {
                 let key = if value.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----") {

@@ -90,7 +90,8 @@ impl Bundle {
         );
         let plan = plan::calculate(project)?;
         ensure!(
-            (plan.test_only != (plan.delivery == Some(Delivery::Production)))
+            !plan.publication_blocked
+                && (plan.test_only != (plan.delivery == Some(Delivery::Production)))
                 && plan.files.len() == 9,
             "Нет полного плана для текущего коммита"
         );
@@ -118,9 +119,13 @@ impl Bundle {
             );
             fs::copy(entry.path(), dir.path().join(name))?;
         }
+        let (manifest, _) = artifacts::read_manifest(&dir.path().join("release.json"))?;
+        ensure!(
+            !manifest.publication_blocked,
+            "Отдельную сборку macOS публиковать нельзя. Нужен полный выпуск для двух ОС."
+        );
         artifacts::verify(project, &plan, dir.path())?;
         let digest = artifacts::digest(&dir.path().join("SHA256SUMS"))?.1;
-        let (manifest, _) = artifacts::read_manifest(&dir.path().join("release.json"))?;
         // verify already compared every Spec (including names and roles) to the plan.
         let artifacts = manifest
             .artifacts

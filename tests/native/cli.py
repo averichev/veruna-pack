@@ -324,7 +324,8 @@ assert versions[-3:] == ["0.2.1", "0.2.2", "0.2.2"]
 assert {f.name: f.read_bytes() for f in directory.iterdir()} == first
 
 # Recovery after the directory move, before the tag. No key, input, or vpk remains.
-del env["TEST_KEY"], env["TEST_PASSWORD"]
+test_key = env.pop("TEST_KEY")
+del env["TEST_PASSWORD"]
 del env["RELEASES_TOKEN"]
 key.unlink()
 assert json.loads(vp("publish", directory2, "--dry-run", "--json")) == preview
@@ -348,7 +349,7 @@ for file in (repo / "releases").rglob("*"):
         blob = file.read_bytes()
         assert all(secret.encode() not in blob for secret in (password, private, token)), file
 
-# Test only the plan and the Windows preflight. There is no issuer, token or network.
+# Production profile with test keys. No issuer, token, or network.
 del env["VERUNA_STAGING_ORIGIN"]
 raw = (here.parents[1] / "examples/fyva.release.toml").read_text()
 (repo / "release.toml").write_text(raw.replace("[native]", "[native]\ndelivery='production'"))
@@ -368,3 +369,38 @@ for modifications in [{}, {"config_sha256": second["config_sha256"]}, {"delivery
     proc = subprocess.run([sys.executable, "-I", "-", path], cwd=repo, input=preflight,
                           capture_output=True, text=True, timeout=10)
     assert proc.returncode == int(bool(modifications)), proc.stderr
+
+# The separate Mac build must never become the two-OS release or reserve its tag.
+mac = plan("macos")
+assert mac["publication_blocked"] and mac["delivery"] == "production" and mac["tag"] is None
+assert mac["origin"] == prod["origin"] and mac["source_commit"] == prod["source_commit"]
+assert len(mac["files"]) == 6 and len(prod["files"]) == 9
+env.update(PATH=original_path, FYVA_SIGNING_KEY=test_key, FYVA_KEY_PASSPHRASE=password)
+tools.mkdir()
+shutil.copy(here / "tools.py", tools / "vpk")
+(tools / "vpk").chmod(0o755)
+build(failure="VERUNA_PRODUCTION_CONFIG")
+env["VERUNA_MACOS_NOTARY_PROFILE"] = "requested"
+build("macos", failure="VERUNA_PRODUCTION_CONFIG")
+del env["VERUNA_MACOS_NOTARY_PROFILE"]
+env["VERUNA_PRODUCTION_CONFIG"] = str(work / "missing.toml")
+build("macos", failure="missing.toml")
+del env["VERUNA_PRODUCTION_CONFIG"]
+build("macos")
+component = repo / mac["release_dir"]
+assert not (repo / prod["release_dir"]).exists()
+assert sorted(f.name for f in component.iterdir()) == mac["files"]
+meta = json.loads((component / "release.json").read_bytes())
+assert meta["delivery"] == "production" and meta["publication_blocked"] and meta["tag"] is None
+assert len(meta["artifacts"]) == 3 and not meta.get("test_only")
+del env["FYVA_SIGNING_KEY"], env["FYVA_KEY_PASSPHRASE"]
+shutil.rmtree(tools)
+vp("verify", component)
+build("macos")
+assert prod == plan() and prod["tag"] not in git("tag").splitlines()
+vp("publish", component, "--dry-run", failure="Отдельную сборку")
+vp("publish", component, "--production", "--confirm-version", prod["version"], "--confirm-sha256",
+   digest((component / "SHA256SUMS").read_bytes()), failure="Отдельную сборку")
+meta["publication_blocked"] = False
+(component / "release.json").write_text(json.dumps(meta))
+vp("verify", component, failure="publication_blocked")

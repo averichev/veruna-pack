@@ -45,6 +45,8 @@ pub struct Manifest {
     pub origin: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub test_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub publication_blocked: bool,
     pub schema_version: u8,
     pub application: String,
     pub identifier: String,
@@ -53,7 +55,7 @@ pub struct Manifest {
     pub cli_version: String,
     pub source_commit: String,
     pub previous_tag: Option<String>,
-    pub tag: String,
+    pub tag: Option<String>,
     pub config_sha256: String,
     pub artifacts: Vec<Artifact>,
 }
@@ -273,6 +275,7 @@ pub fn finish(
         delivery: plan.delivery,
         origin: plan.origin.clone(),
         test_only: plan.test_only,
+        publication_blocked: plan.publication_blocked,
         schema_version: 1,
         application: project.config.slug.clone(),
         identifier: project.identifier().into(),
@@ -281,7 +284,7 @@ pub fn finish(
         cli_version: env!("CARGO_PKG_VERSION").into(),
         source_commit: plan.source_commit.clone(),
         previous_tag: plan.previous_tag.clone(),
-        tag: plan.tag.clone().unwrap(),
+        tag: plan.tag.clone(),
         config_sha256: project.fingerprint.clone(),
         artifacts,
     };
@@ -396,6 +399,10 @@ pub fn verify_using(
     ensure!(
         manifest.test_only == plan.test_only,
         "Неверная отметка test_only"
+    );
+    ensure!(
+        manifest.publication_blocked == plan.publication_blocked,
+        "Неверная отметка publication_blocked"
     );
     let differences = metadata_differences(
         serde_json::json!({

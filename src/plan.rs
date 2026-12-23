@@ -23,6 +23,8 @@ pub struct Plan {
     pub origin: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub test_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub publication_blocked: bool,
     pub source_commit: String,
     pub previous_tag: Option<String>,
     pub tag: Option<String>,
@@ -256,7 +258,6 @@ pub fn calculate(project: &Project) -> Result<Plan> {
             "Версия native-desktop {v}: каждое число X.Y.Z должно быть от 0 до 65535"
         );
     }
-    let tag = version.as_ref().map(|v| format!("v{v}"));
     let mut changelog = String::new();
     if let Some(version) = &version {
         changelog = format!("# Версия {version}\n");
@@ -285,7 +286,8 @@ pub fn calculate(project: &Project) -> Result<Plan> {
             && delivery != Some(crate::native::Delivery::Production),
         source_commit: sha,
         previous_tag: previous.map(|(_, t, _)| t.clone()),
-        tag,
+        tag: None,
+        publication_blocked: false,
         version,
         release_dir: None,
         bump,
@@ -299,7 +301,9 @@ pub fn calculate(project: &Project) -> Result<Plan> {
 
 impl Plan {
     pub fn warning(&self) -> &'static str {
-        if self.delivery == Some(crate::native::Delivery::Production) {
+        if self.publication_blocked {
+            "Production для macOS. Отдельная сборка без тега. Публикация запрещена."
+        } else if self.delivery == Some(crate::native::Delivery::Production) {
             "Production. Отправка требует явного подтверждения версии и SHA-256."
         } else if self.delivery.is_some() {
             "Только для изолированного стенда"
@@ -314,7 +318,11 @@ impl Plan {
             .iter()
             .map(|t| format!("{}-{}", t.os, t.arch))
             .collect();
+        // A Mac-only build must not reserve the version of the two-platform release.
+        self.publication_blocked = self.delivery == Some(crate::native::Delivery::Production)
+            && self.platforms == ["macos-universal"];
         if let Some(version) = &self.version {
+            self.tag = (!self.publication_blocked).then(|| format!("v{version}"));
             self.release_dir =
                 Some(project.release_path(&version.to_string(), project.platform.as_ref()));
             self.files = artifacts::release_files(&artifacts::specs(project, self));
@@ -337,7 +345,7 @@ impl Plan {
         if let Some(version) = &self.version {
             output.push_str(&format!(
                 "Версия: {version}\nБудущий тег: {}\nПлатформы: {}\nФайлы:\n",
-                self.tag.as_ref().unwrap(),
+                self.tag.as_deref().unwrap_or("не создаётся"),
                 self.platforms.join(", ")
             ));
             let directory = self.release_dir.as_ref().unwrap();

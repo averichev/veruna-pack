@@ -52,15 +52,27 @@ pub fn build(
     windows_stage: Option<&Path>,
 ) -> Result<()> {
     eprintln!("veruna-pack: {}", plan.warning());
-    let issuer = if plan.delivery == Some(super::Delivery::Production) {
+    if plan.publication_blocked {
+        ensure!(
+            matches!(project.targets(), [t] if t.os == "macos") && windows_stage.is_none(),
+            "Для отдельной сборки macOS не указывайте --windows-stage"
+        );
+    } else if plan.delivery == Some(super::Delivery::Production) {
         ensure!(
             project.targets().len() == 2,
-            "Production собирается только с --platform all"
+            "Для production выберите --platform macos или --platform all"
         );
+    }
+    let issuer = if super::production::requires_audit(plan) {
         let policy = super::production::Policy::load(project)?;
-        policy.check_build_env()?;
+        policy.check_build_env(project)?;
         Some(policy)
     } else {
+        if plan.publication_blocked {
+            eprintln!(
+                "veruna-pack: PKG без Developer ID Installer и нотариализации. Подпись обновления Ed25519 обязательна."
+            );
+        }
         None
     };
     let version = plan.version.as_ref().unwrap().to_string();

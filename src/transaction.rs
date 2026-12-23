@@ -229,7 +229,7 @@ fn execute(
             builder(&staged_project, &plan, &staged, &cache, &material)?;
             artifacts::finish(&staged_project, &plan, &staged, &material)?;
             verify(&staged_project, &plan, &staged)?;
-            if plan.delivery == Some(crate::native::Delivery::Production) {
+            if crate::native::production::requires_audit(&plan) {
                 crate::native::production::Policy::load(project)?
                     .audit_mac(project, &plan, &staged)?;
             }
@@ -251,6 +251,15 @@ fn execute(
                 )
             });
         }
+    }
+    if plan.publication_blocked {
+        println!(
+            "{}\nКаталог: {}\nКоммит: {}",
+            plan.warning(),
+            destination.display(),
+            plan.source_commit
+        );
+        return Ok(());
     }
     let tag = plan.tag.as_ref().unwrap();
     if project.config.push_tag {
@@ -294,6 +303,9 @@ fn finalize(
             plan.version.as_ref().unwrap(),
             plan.source_commit
         );
+    }
+    if plan.publication_blocked {
+        return Ok(());
     }
     git::annotate(
         project,
@@ -346,7 +358,7 @@ fn release_conflict(
          2. Если это незавершённая локальная сборка: сохраните каталог под другим именем и повторите build.\n",
         destination.display(),
         plan.version.as_ref().unwrap(),
-        plan.tag.as_ref().unwrap(),
+        plan.tag.as_deref().unwrap_or("не создаётся"),
         plan.source_commit
     );
     if let Some(backup) = conflict_backup(destination) {

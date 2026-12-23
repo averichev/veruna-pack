@@ -17,7 +17,8 @@ env = os.environ
 args = sys.argv[1:]
 mode = env.get("TEST_FAILURE")
 identity = env.get("TEST_APP_IDENTITY", "-")
-assert not {"TEST_KEY", "TEST_PASSWORD", "CARGO_BUILD_TARGET", "RELEASES_TOKEN"} & env.keys()
+assert not {"TEST_KEY", "TEST_PASSWORD", "FYVA_SIGNING_KEY", "FYVA_KEY_PASSPHRASE",
+            "CARGO_BUILD_TARGET", "RELEASES_TOKEN"} & env.keys()
 assert not any(k.upper().startswith("VPK_") for k in env)
 assert not any("PRIVATE KEY" in a for a in sys.argv)
 

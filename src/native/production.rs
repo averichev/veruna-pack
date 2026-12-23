@@ -10,6 +10,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// Never fall back to an unsigned PKG after the operator requested distribution signing.
+pub(crate) fn requires_audit(plan: &Plan) -> bool {
+    plan.delivery == Some(Delivery::Production)
+        && (!plan.publication_blocked
+            || [
+                "VERUNA_PRODUCTION_CONFIG",
+                "VERUNA_MACOS_INSTALLER_IDENTITY",
+                "VERUNA_MACOS_NOTARY_PROFILE",
+            ]
+            .iter()
+            .any(|name| env::var_os(name).is_some()))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Policy {
@@ -21,6 +34,7 @@ pub(crate) struct Policy {
     mac_team: String,
     pub mac_app_sha1: String,
     mac_installer: String,
+    #[serde(default)]
     windows_sha1: String,
     #[serde(skip)]
     pub root: PathBuf,
@@ -110,21 +124,26 @@ impl Policy {
                     .mac_installer
                     .ends_with(&format!("({})", self.mac_team))
                 && thumb(&self.mac_app_sha1)
-                && thumb(&self.windows_sha1),
+                && (!project.targets().iter().any(|t| t.os == "windows")
+                    || thumb(&self.windows_sha1)),
             "Не заданы доверенные сертификаты издателя"
         );
         Ok(())
     }
 
-    pub fn check_build_env(&self) -> Result<()> {
+    pub fn check_build_env(&self, project: &Project) -> Result<()> {
         ensure!(
             env::var("FYVA_SIGN_IDENTITY")
                 .is_ok_and(|s| s.eq_ignore_ascii_case(&self.mac_app_sha1))
                 && env::var("VERUNA_MACOS_INSTALLER_IDENTITY").ok().as_ref()
                     == Some(&self.mac_installer)
-                && env::var_os("VERUNA_MACOS_NOTARY_PROFILE").is_some()
-                && env::var_os("VERUNA_WINDOWS_SIGNER").is_some(),
-            "Для production нужны Developer ID Application, Developer ID Installer, нотариализация и подпись Windows"
+                && env::var_os("VERUNA_MACOS_NOTARY_PROFILE").is_some(),
+            "Для распространения нужны Developer ID Application, Developer ID Installer и нотариализация"
+        );
+        ensure!(
+            !project.targets().iter().any(|t| t.os == "windows")
+                || env::var_os("VERUNA_WINDOWS_SIGNER").is_some(),
+            "Для полного выпуска нужна подпись Windows"
         );
         Ok(())
     }
