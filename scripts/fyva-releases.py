@@ -105,10 +105,11 @@ class Run:
         self.work = args.work.resolve(strict=True)
         self.app = self.work / 'Fyva test'
         self.tmp = tmp
-        self.cli = cargo_binary(ROOT, 'build', '--bin', 'veruna-pack')
+        # Each independent CLI invocation rechecks both full packages and installers.
+        self.cli = cargo_binary(ROOT, 'build', '--release', '--bin', 'veruna-pack')
         self.server = cargo_binary(args.releases, 'build', '--release', '--bin', 'veruna-releases')
-        self.origin = os.environ['VERUNA_STAGING_ORIGIN'].removesuffix('/')
         self.chrome = args.chrome
+        self.click = args.browser_downloads
         self.sources = {}
         self.previews = {}
         self.directories = {}
@@ -125,7 +126,12 @@ class Run:
             self.directories[v] = directory
             preview = json.loads(subprocess.check_output(
                 [self.cli, 'publish', directory, '--dry-run', '--json'], cwd=source))
-            assert preview['can_publish'] and self.origin == preview['origin'] and preview['version'] == v
+            if not preview['can_publish']:
+                raise ValueError(preview['reason'])
+            # The CLI has compared the operator's origin to the verified Git snapshot.
+            if v == A:
+                self.origin = preview['origin']
+            assert self.origin == preview['origin'] and preview['version'] == v
             self.previews[v] = preview
         for path in ('release/identity.json', 'release/updates.toml', 'release.toml', 'desktop/runtime/Cargo.toml'):
             assert (self.sources[A] / path).read_bytes() == (self.sources[B] / path).read_bytes()
@@ -139,9 +145,17 @@ class Run:
         assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=sdk, text=True).strip() == rev
         self.fixture = cargo_binary(sdk, 'build', '--example', 'verify_fixture')
         if args.mode == 'smoke':
-            self.test = cargo_binary(ROOT, 'test', '--bin', 'veruna-pack', '--no-run')
+            self.test = cargo_binary(ROOT, 'test', '--release', '--bin', 'veruna-pack', '--no-run')
             shutil.copy(ROOT / 'scripts/fyva-tls.rs', sdk / 'examples/')
             self.probe = cargo_binary(sdk, 'build', '--example', 'fyva-tls')
+            # Add only test code to the disposable SDK checkout. Neither the installed
+            # app nor the stock TLS probe above can see the temporary loopback root.
+            shutil.copy(ROOT / 'scripts/fyva-client.rs', sdk / 'src/tests/')
+            with (sdk / 'src/tests/client.rs').open('a') as f:
+                f.write('\n#[cfg(unix)]\ninclude!("fyva-client.rs");\n')
+            with (sdk / 'src/transport.rs').open('a') as f:
+                f.write('\n#[cfg(test)]\npub(crate) fn for_test(agent: ureq::Agent) -> Https { Https(agent) }\n')
+            self.client_test = cargo_binary(sdk, 'test', '--lib', '--no-run')
 
     def audit(self, v, context=None, keep=None):
         """Independent public GETs with trusted local names and SDK identity. No redirects."""
@@ -165,6 +179,7 @@ class Run:
         doc = get('/fyva/manifest.json?limit=1')
         assert doc['schema_version'] == 2 and doc['app'] == 'fyva'
         preview = self.previews[v]
+        paths = {}
         names = {p['name']: p['filename'] for p in preview['parts']}
         with tempfile.TemporaryDirectory(dir=self.tmp) as download:
             for a in preview['release']['artifacts']:
@@ -175,6 +190,7 @@ class Run:
                 assert remote['purpose'] == role and remote['target'] == target
                 path = f"/fyva/releases/{v}/artifacts/{remote['id']}/download"
                 assert remote['download_url'] == self.origin + path
+                paths[a['file']] = path
                 if role == 'installer':
                     assert get(f'/fyva/latest/{target}?type=installer&format={fmt}', 307) == path
                 name = names[a['file']]
@@ -189,8 +205,10 @@ class Run:
             if keep:
                 (Path(download) / names[keep]).rename(self.tmp / names[keep])
         print(f'{v} manifest, 6 downloads, both /latest redirects and both SDK signatures OK', flush=True)
+        return paths
 
     def serve(self, token):
+        receipts = {}
         print('Commands: publish 0.2.0 | check 0.2.0 | publish 0.2.1 | check 0.2.1 | exit')
         while True:
             try:
@@ -206,7 +224,17 @@ class Run:
             if action == 'publish':
                 env['RELEASES_TOKEN'] = token
             flag = '--staging' if action == 'publish' else '--check-only'
-            result = subprocess.run([self.cli, 'publish', self.directories[v], flag], cwd=self.sources[v], env=env)
+            result = subprocess.run([self.cli, 'publish', self.directories[v], flag, '--json'],
+                                    cwd=self.sources[v], env=env, stdout=subprocess.PIPE, text=True)
+            # A POST receipt is valid even if the subsequent public GET failed.
+            if result.stdout:
+                info = json.loads(result.stdout)
+                print(result.stdout, end='', flush=True)
+                if receipt := info['receipt']:
+                    identity = (receipt['release_id'], receipt['published_at'])
+                    if v in receipts and (receipt['http_status'] != 200 or receipts[v] != identity):
+                        raise RuntimeError('Unexpected publication identity on retry')
+                    receipts[v] = identity
             if result.returncode == 0:
                 try:
                     self.audit(v)
@@ -224,7 +252,11 @@ def main():
     parser.add_argument('--sdk', type=Path, default=ROOT.parent / 'veruna-desktop-updates')
     parser.add_argument('--port', type=int)
     parser.add_argument('--chrome', type=Path)
+    parser.add_argument('--browser-downloads', action='store_true',
+                        help='Click both installer links in Chromium (needs Node and playwright-core)')
     args = parser.parse_args()
+    if args.browser_downloads and (not args.chrome or args.mode != 'smoke'):
+        parser.error('--browser-downloads requires smoke and --chrome')
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix='fyva-stage-') as tmp:
         run = Run(args, Path(tmp))

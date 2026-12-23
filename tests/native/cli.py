@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import socket
 import struct
@@ -36,6 +37,26 @@ env.update(RELEASES_TOKEN=token, PATH=str(tools) + os.pathsep + env["PATH"], GIT
 repo.mkdir()
 tools.mkdir()
 exe.parent.mkdir(parents=True)
+
+
+def check_live_executable():
+    # Test the installation probe without starting Fyva or inspecting another user's processes.
+    probe = runpy.run_path(str(here.parents[1] / "scripts/fyva-installed.py"))
+    binary = work / "running binary"
+    shutil.copy("/bin/sleep", binary)
+    with subprocess.Popen([binary, "15"]) as child:
+        try:
+            assert probe["mapped_executable"](child.pid, binary)
+            binary.rename(work / "old binary")
+            shutil.copy("/bin/sleep", binary)
+            assert not probe["mapped_executable"](child.pid, binary)
+            assert child.poll() is None
+        finally:
+            child.terminate()
+
+
+if packer == "mock":
+    check_live_executable()
 
 
 def git(*args):

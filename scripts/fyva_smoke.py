@@ -1,4 +1,5 @@
 """Loopback-only fault injection in front of a real, unmodified Releases."""
+import base64
 import contextlib
 import hashlib
 from html.parser import HTMLParser
@@ -6,11 +7,14 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer, SimpleHTTPRequestHandler
 import json
 import os
+from pathlib import Path
 import shutil
 import ssl
 import subprocess
 from threading import Thread
 from urllib.parse import urlsplit
+
+MANIFEST = '/fyva/manifest.json?limit=1'
 
 
 @contextlib.contextmanager
@@ -50,6 +54,8 @@ class Proxy(BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert 'Authorization' not in self.headers
+        if self.server.client:
+            assert self.headers['User-Agent'] == 'veruna-desktop-updates'
         self.server.gets.append(self.path)
         if self.server.fault == 'bad-read':
             self.send_response(307)
@@ -64,7 +70,17 @@ class Proxy(BaseHTTPRequestHandler):
                 if value := response.getheader(key):
                     self.send_header(key, value)
             self.end_headers()
-            shutil.copyfileobj(response, self.wfile)
+            if self.path in self.server.rewrite:
+                # Only test responses change. Keep the published store immutable.
+                before, after = self.server.rewrite[self.path]
+                data = response.read()
+                assert before in data and len(before) == len(after)
+                self.wfile.write(data.replace(before, after))
+            elif self.path == self.server.interrupt:
+                self.wfile.write(response.read(65536))
+                self.close_connection = True
+            else:
+                shutil.copyfileobj(response, self.wfile)
 
     def do_POST(self):
         s = self.server
@@ -119,7 +135,8 @@ class Proxy(BaseHTTPRequestHandler):
             body = response.read()
             s.status = response.status
             if s.status in (200, 201):
-                s.receipt = json.loads(body)
+                response_json = json.loads(body)
+                s.receipt = {k: response_json[k] for k in ('published_at', 'release_id', 'status', 'version')}
             if s.fault == 'lost':
                 return
             self.send_response(s.status)
@@ -128,7 +145,62 @@ class Proxy(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
-def browser(run, backend, v):
+def foreign_signature(doc, root):
+    """Keep the original kid and signing input, sign it with an unrelated test key."""
+    data, signature = json.loads(doc)['jws'].encode().rsplit(b'.', 1)
+    key, message = root / 'foreign.pem', root / 'signing-input'
+    message.write_bytes(data)
+    try:
+        subprocess.run(['openssl', 'genpkey', '-algorithm', 'Ed25519', '-out', key], check=True)
+        wrong = subprocess.check_output(['openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', key, '-in', message])
+    finally:
+        key.unlink(missing_ok=True)
+        message.unlink(missing_ok=True)
+    bad = doc.replace(signature, base64.urlsafe_b64encode(wrong).rstrip(b'='))
+    assert bad != doc and len(doc) == len(bad)
+    return bad
+
+
+def client_checks(run, proxy, paths, v, cases):
+    """Compare every SDK GET, independently from browser, publisher and audit traffic."""
+    for os_name in ('mac', 'win'):
+        update = paths[os_name + '_update']
+        package = paths[os_name + '_package']
+        metadata = [MANIFEST, update]
+        for case in cases:
+            expected = metadata.copy()
+            if case == 'signature':
+                part, = [p for p in run.previews[v]['parts'] if p['name'] == os_name + '_update']
+                doc = (run.directories[v] / part['filename']).read_bytes()
+                bad = foreign_signature(doc, run.tmp)
+                proxy.rewrite = {
+                    MANIFEST: (hashlib.sha256(doc).hexdigest().encode(), hashlib.sha256(bad).hexdigest().encode()),
+                    update: (doc, bad),
+                }
+            elif case == 'interrupted':
+                proxy.interrupt = package
+                expected.append(package)
+            elif case == 'roundtrip':
+                expected += [package] + metadata + metadata + [package]
+            env = dict(os.environ, TEST_OS=os_name, TEST_CASE=case, TEST_ORIGIN=run.origin,
+                       TEST_CA=str(run.tmp / 'ca.pem'), TEST_INSTALLED='0.2.1' if case == 'older'
+                       else v if case == 'current' else '0.2.0',
+                       TEST_IDENTITY=str(run.sources['0.2.0'] / 'release/identity.json'))
+            proxy.gets.clear()
+            proxy.client = True
+            try:
+                result = subprocess.run([run.client_test, '--ignored', '--exact',
+                                         'tests::client::staging_client'], cwd=run.tmp,
+                                        env=env, timeout=120, text=True, capture_output=True)
+                assert result.returncode == 0 and '1 passed' in result.stdout, result.stdout + result.stderr
+                assert proxy.gets == expected, (case, os_name, proxy.gets, expected)
+            finally:
+                proxy.client, proxy.rewrite, proxy.interrupt = False, {}, None
+            print(f'{v} SDK {os_name} {case}: {len(expected)} GET, '
+                  f'{expected.count(package)} full, no installer OK', flush=True)
+
+
+def browser(run, backend, v, paths):
     # This additional copy exercises the explicitly local HTTP API, without
     # adding the test CA to a browser profile or disabling TLS verification.
     site = run.tmp / ('web-' + v)
@@ -149,10 +221,18 @@ def browser(run, backend, v):
 
     server = ThreadingHTTPServer(('127.0.0.1', 0), Website)
     with serve(server):
+        website = f'http://127.0.0.1:{server.server_port}/'
+        if run.click:
+            command = Path(__file__).with_name('fyva-downloads.cjs')
+            inputs = dict(site=website, base=f'http://127.0.0.1:{backend}', paths=paths,
+                          preview=run.previews[v])
+            subprocess.run(['node', command, run.chrome], check=True, timeout=120,
+                           input=json.dumps(inputs), text=True, cwd=run.tmp)
+            return
         page = subprocess.run([run.chrome, '--headless', '--disable-background-networking',
                                '--no-first-run', '--user-data-dir=' + str(run.tmp / ('browser-' + v)),
                                '--virtual-time-budget=10000', '--dump-dom',
-                               f'http://127.0.0.1:{server.server_port}/'], check=True, timeout=60,
+                               website], check=True, timeout=60,
                               text=True, capture_output=True).stdout
     class Downloads(HTMLParser):
         def __init__(self):
@@ -188,6 +268,7 @@ def smoke(run, backend, token, history, A, B):
     proxy.socket = certificates(run.tmp).wrap_socket(proxy.socket, server_side=True)
     proxy.backend, proxy.token = backend, token
     proxy.posts, proxy.gets, proxy.fault = 0, [], None
+    proxy.client, proxy.rewrite, proxy.interrupt = False, {}, None
     ctx = ssl.create_default_context(cafile=run.tmp / 'ca.pem')
 
     def request(v, fault='', error=None, check=False):
@@ -208,12 +289,17 @@ def smoke(run, backend, token, history, A, B):
             assert error in logs, logs
         else:
             assert len(proxy.gets) == 7 and '"public_verified":true' in logs, logs
+        if not error or fault == 'bad-read':
+            info, = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
+            expected = None if check else dict(proxy.receipt, http_status=proxy.status)
+            assert info == dict(origin=run.origin, version=v, receipt=expected, public_verified=not error)
         print(v, fault or ('GET only' if check else 'publish'), proxy.status, error or 'OK', flush=True)
         proxy.fault = ''
         return proxy.status
 
     with serve(proxy):
-        probe = subprocess.run([run.probe], capture_output=True, text=True, timeout=60)
+        probe = subprocess.run([run.probe], capture_output=True, text=True, timeout=60,
+                               env=dict(os.environ, VERUNA_STAGING_ORIGIN=run.origin))
         assert probe.returncode and 'UnknownIssuer' in probe.stderr and not proxy.gets, probe.stderr
         print('SDK rejected the private CA (UnknownIssuer)', flush=True)
         # The unmodified production CLI must reject this private test CA.
@@ -228,9 +314,10 @@ def smoke(run, backend, token, history, A, B):
         request(A, check=True)
         assert request(A) == 200 and proxy.receipt == first
         print('A', first, flush=True)
-        run.audit(A, ctx, keep='mac_installer')
+        paths = run.audit(A, ctx, keep='mac_installer')
+        client_checks(run, proxy, paths, A, ['current', 'older'])
         if run.chrome:
-            browser(run, backend, A)
+            browser(run, backend, A, paths)
         request(B, 'cut', 'неизвестен')
         run.audit(A, ctx)
         assert request(B, 'hash', '422') == 422
@@ -241,11 +328,12 @@ def smoke(run, backend, token, history, A, B):
         print('B', second, flush=True)
         assert request(B, 'notes', '409') == 409
         assert request(B, 'filename', '409') == 409
-        run.audit(B, ctx, keep='mac_package')
+        paths = run.audit(B, ctx, keep='mac_package')
+        client_checks(run, proxy, paths, B, ['signature', 'interrupted', 'roundtrip', 'current'])
         from fyva_mac_apply import replace
         replace(run.tmp / 'Fyva-osx-universal-Setup.pkg', run.tmp / 'Fyva-0.2.1-osx-universal-full.nupkg')
         if run.chrome:
-            browser(run, backend, B)
+            browser(run, backend, B, paths)
         events = history()
         assert len(events) == 2 and {e['release_id'] for e in events} == {first['release_id'], second['release_id']}
         print('Two publication events. Smoke OK.')

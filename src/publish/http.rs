@@ -34,7 +34,7 @@ pub(super) struct Receipt {
     version: String,
     status: String,
     release_id: String,
-    published_at: u64,
+    pub(super) published_at: u64,
 }
 
 fn parse_receipt(code: u16, bytes: &[u8], version: &str) -> Result<Receipt> {

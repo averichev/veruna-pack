@@ -237,7 +237,12 @@ fn network(bundle: &Bundle, send: bool, json: bool, agent: &ureq::Agent) -> Resu
     } else {
         None
     };
-    let checked = public::check(agent, origin, bundle);
+    let checked = public::check(
+        agent,
+        origin,
+        bundle,
+        receipt.as_ref().map(|r| r.published_at),
+    );
     if json {
         println!(
             "{}",

@@ -9,10 +9,16 @@ work=${2:?Missing absolute exchange directory}
 [[ "$work" == /* ]]
 app="$work/Fyva test"
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
+if ! veruna-pack publish --help >/dev/null 2>&1; then
+    echo 'В PATH нет veruna-pack с командой publish. Соберите CLI из текущего VerunaPack и добавьте его каталог в начало PATH.' >&2
+    exit 1
+fi
 if [[ $action == prepare ]]; then
     fyva=${3:?Missing Fyva repository}
     origin=${4:?Missing HTTPS origin}
     bash "$root/examples/prepare-fyva-test.sh" "$fyva" "$work" "${5:-HEAD}"
+    # The local-only bundle predates the staging profile and cannot be used on Windows.
+    rm -- "$work/fyva.bundle"
     cd "$app"
     python3 - "$origin" <<'PY'
 import json, sys

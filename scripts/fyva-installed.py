@@ -44,7 +44,18 @@ def running():
     $apps = @(Get-Process -Name 'fyva' -ErrorAction SilentlyContinue | Select-Object Id,Path)
     ConvertTo-Json -InputObject $apps -Compress"""
     data = subprocess.check_output(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script])
-    return [(p['Id'], Path(p['Path'])) for p in json.loads(data.decode('utf-8-sig'))]
+    apps = json.loads(data.decode('utf-8-sig'))
+    if any(not p.get('Path') for p in apps):
+        return []  # Process exiting, or path unavailable. Never count that as success.
+    return [(p['Id'], Path(p['Path'])) for p in apps]
+
+
+def mapped_executable(pid, exe):
+    # A renamed app may leave its original inode mapped while --version already
+    # launches the replacement at the same path. Intersect PID, text and file.
+    result = subprocess.run(['/usr/sbin/lsof', '-nP', '-a', '-p', str(pid), '-d', 'txt', '-Fp', exe],
+                            capture_output=True, timeout=10)
+    return result.returncode == 0 and f'p{pid}'.encode() in result.stdout.splitlines()
 
 
 def main():
@@ -78,10 +89,14 @@ def main():
     if exe.resolve(strict=True) != exe or hashlib.sha256(exe.read_bytes()).digest() != expected:
         sys.exit('Installation path or binary differs from the trusted package')
     if sys.platform == 'darwin':
+        if not mapped_executable(pid, exe):
+            sys.exit('The running process is not using the installed executable')
         subprocess.run(['codesign', '--verify', '--strict', '--all-architectures', app], check=True)
     version = subprocess.check_output([exe, '--version'], text=True, timeout=10)
     time.sleep(2)
-    if version != args.version + '\n' or running() != current:
+    if (version != args.version + '\n' or running() != current
+            or hashlib.sha256(exe.read_bytes()).digest() != expected
+            or (sys.platform == 'darwin' and not mapped_executable(pid, exe))):
         sys.exit('Unexpected version or unstable process count')
     print(json.dumps(dict(pid=pid, path=str(actual), version=args.version, sha256=expected.hex())))
 
