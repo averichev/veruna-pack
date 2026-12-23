@@ -1,5 +1,5 @@
 //! The application's build profile selects the endpoint. The operator can only confirm it.
-use crate::{config::Project, git};
+use crate::{config::Project, git, native::Delivery};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{fs, path::Path};
@@ -11,10 +11,20 @@ struct Updates {
     origin: String,
 }
 
-pub fn read_origin(bytes: &[u8]) -> Result<String> {
+pub const PRODUCTION: &str = "https://app.releases.veruna.systems";
+
+pub fn read_origin(bytes: &[u8], mode: Delivery) -> Result<String> {
     let updates: Updates = toml::from_str(std::str::from_utf8(bytes)?)
         .map_err(|_| anyhow::anyhow!("В release/updates.toml ожидается только origin"))?;
-    normalize(&updates.origin)
+    if mode == Delivery::Production {
+        ensure!(
+            updates.origin == PRODUCTION,
+            "Production требует точного HTTPS origin издателя"
+        );
+        Ok(PRODUCTION.to_owned())
+    } else {
+        normalize(&updates.origin)
+    }
 }
 
 fn normalize(raw: &str) -> Result<String> {

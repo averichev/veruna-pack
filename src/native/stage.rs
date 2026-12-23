@@ -42,6 +42,8 @@ fn only(directory: &Path, names: &[&str]) -> Result<()> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stage {
+    delivery: Option<super::Delivery>,
+    config_sha256: Option<String>,
     source_commit: String,
     version: String,
     target: String,
@@ -62,6 +64,17 @@ pub(super) fn windows(
     let stage: Stage =
         serde_json::from_slice(&read_limited(&source.join("stage.json"), 16 * 1024)?)?;
     let version = plan.version.as_ref().unwrap().to_string();
+    if plan.delivery == Some(super::Delivery::Production)
+        || stage.delivery.is_some()
+        || stage.config_sha256.is_some()
+    {
+        ensure!(
+            stage.delivery == plan.delivery
+                && stage.config_sha256 == plan.config_sha256
+                && stage.config_sha256.is_some(),
+            "stage.json не соответствует режиму или отпечатку профиля"
+        );
+    }
     ensure!(
         stage.source_commit == plan.source_commit
             && stage.version == version

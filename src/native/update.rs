@@ -12,6 +12,22 @@ use std::path::Path;
 
 const TYPE: &str = "veruna-native-update+jws";
 
+// A historical release is not required to be in the local Git checkout.
+// This untrusted hint becomes usable only after verify() checks both JWS.
+pub fn described_commit(path: &Path) -> Result<String> {
+    use anyhow::{Context, ensure};
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let envelope: Envelope = serde_json::from_slice(&read_limited(path, 8192)?)?;
+    let part = envelope.jws.split('.').nth(1).context("Нет payload JWS")?;
+    let data: Payload = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part)?)?;
+    let commit = data.source_commit;
+    ensure!(
+        matches!(commit.len(), 40 | 64) && commit.bytes().all(|c| c.is_ascii_hexdigit()),
+        "Неверный source_commit"
+    );
+    Ok(commit)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {

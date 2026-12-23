@@ -52,6 +52,17 @@ pub fn build(
     windows_stage: Option<&Path>,
 ) -> Result<()> {
     eprintln!("veruna-pack: {}", plan.warning());
+    let issuer = if plan.delivery == Some(super::Delivery::Production) {
+        ensure!(
+            project.targets().len() == 2,
+            "Production собирается только с --platform all"
+        );
+        let policy = super::production::Policy::load(project)?;
+        policy.check_build_env()?;
+        Some(policy)
+    } else {
+        None
+    };
     let version = plan.version.as_ref().unwrap().to_string();
     let work = output.parent().unwrap();
     let windows = if project.targets().iter().any(|t| t.os == "windows") {
@@ -114,6 +125,12 @@ pub fn build(
         } else {
             let mac = native.macos.as_ref().unwrap();
             let identity = stage::signing_identity(project, &input)?;
+            if let Some(policy) = &issuer {
+                ensure!(
+                    identity.eq_ignore_ascii_case(&policy.mac_app_sha1),
+                    "Сертификат приложения отличается от Developer ID издателя"
+                );
+            }
             cmd.arg("pack");
             if let Some(installer) = option("VERUNA_MACOS_INSTALLER_IDENTITY")? {
                 ensure!(
@@ -188,7 +205,7 @@ pub fn build(
             )?;
         }
         if signed_windows {
-            package::check_windows_signatures(&dir.join(&names.package), &installer)?;
+            package::windows_hashes(native, &dir.join(&names.package), &installer)?;
         }
         package::check_input(
             project,

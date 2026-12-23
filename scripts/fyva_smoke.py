@@ -1,4 +1,4 @@
-"""Loopback-only fault injection in front of a real, unmodified Releases."""
+"""Loopback-only fault injection and an optional read-only browser check."""
 import base64
 import contextlib
 import hashlib
@@ -53,11 +53,15 @@ class Proxy(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        assert 'Authorization' not in self.headers
+        assert 'Authorization' not in self.headers and 'Cookie' not in self.headers
         if self.server.client:
             assert self.headers['User-Agent'] == 'veruna-desktop-updates'
         self.server.gets.append(self.path)
-        if self.server.fault == 'bad-read':
+        if self.server.fault == 'missing':
+            self.send_response(404)
+            self.end_headers()
+            return
+        if self.server.fault == 'bad-read' and self.server.status == 201:
             self.send_response(307)
             self.send_header('Location', '/unexpected')
             self.end_headers()
@@ -200,17 +204,20 @@ def client_checks(run, proxy, paths, v, cases):
                   f'{expected.count(package)} full, no installer OK', flush=True)
 
 
-def browser(run, backend, v, paths):
-    # This additional copy exercises the explicitly local HTTP API, without
-    # adding the test CA to a browser profile or disabling TLS verification.
+def browser(run, backend, v, paths, production=False):
     site = run.tmp / ('web-' + v)
     shutil.copytree(run.sources[v] / 'website', site)
     index = site / 'index.html'
     links = index.read_bytes()
     prefix = b'https://app.releases.veruna.systems/fyva/latest/'
     assert links.count(prefix) == 2
-    base = f'http://127.0.0.1:{backend}/fyva/latest/'
-    index.write_bytes(links.replace(prefix, base.encode()))
+    if production:
+        assert backend is None and run.click and run.origin == 'https://app.releases.veruna.systems'
+        endpoint = run.origin
+    else:
+        endpoint = f'http://127.0.0.1:{backend}'
+        base = endpoint + '/fyva/latest/'
+        index.write_bytes(links.replace(prefix, base.encode()))
 
     class Website(SimpleHTTPRequestHandler):
         def __init__(self, *args):
@@ -224,7 +231,7 @@ def browser(run, backend, v, paths):
         website = f'http://127.0.0.1:{server.server_port}/'
         if run.click:
             command = Path(__file__).with_name('fyva-downloads.cjs')
-            inputs = dict(site=website, base=f'http://127.0.0.1:{backend}', paths=paths,
+            inputs = dict(site=website, base=endpoint, paths=paths, production=production,
                           preview=run.previews[v])
             subprocess.run(['node', command, run.chrome], check=True, timeout=120,
                            input=json.dumps(inputs), text=True, cwd=run.tmp)
@@ -270,8 +277,15 @@ def smoke(run, backend, token, history, A, B):
     proxy.posts, proxy.gets, proxy.fault = 0, [], None
     proxy.client, proxy.rewrite, proxy.interrupt = False, {}, None
     ctx = ssl.create_default_context(cafile=run.tmp / 'ca.pem')
+    journal = run.tmp / 'publisher'
+    journal.mkdir()
 
-    def request(v, fault='', error=None, check=False):
+    def recorded(v):
+        data = (journal / f'fyva-{v}.status.json').read_text()
+        assert token not in data and json.loads(data)['digest'] == run.previews[v]['digest']
+        return json.loads(data)
+
+    def request(v, fault='', error=None, check=False, guarded=False, skip=False):
         proxy.expected, proxy.fault, proxy.status = run.previews[v], fault, None
         before = proxy.posts
         proxy.gets.clear()
@@ -279,23 +293,58 @@ def smoke(run, backend, token, history, A, B):
                    TEST_RELEASE_DIR=str(run.directories[v]))
         if not check:
             env['RELEASES_TOKEN'] = token
+        if guarded:
+            env['TEST_JOURNAL'] = str(journal)
         result = subprocess.run([run.test, '--exact', 'publish::tests::loopback', '--ignored', '--nocapture'],
                                 cwd=run.sources[v], env=env, text=True, capture_output=True, timeout=300)
         logs = result.stdout + result.stderr
         assert token not in logs
-        assert proxy.posts == before + int(not check), logs
+        assert proxy.posts == before + int(not check and not skip), logs
         assert (result.returncode != 0) == bool(error), logs
         if error:
             assert error in logs, logs
-        else:
+        elif not guarded:
             assert len(proxy.gets) == 7 and '"public_verified":true' in logs, logs
-        if not error or fault == 'bad-read':
+        if guarded:
+            if skip:
+                assert '"state":"published"' in logs
+            elif fault == 'bad-read':
+                assert recorded(v)['status'] == 'published_unverified'
+                assert recorded(v)['receipt'] == dict(proxy.receipt, http_status=201)
+            elif fault == 'lost':
+                assert recorded(v)['status'] == 'unknown'
+                assert recorded(v)['receipt'] is None
+        elif not error or fault == 'bad-read':
             info, = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
             expected = None if check else dict(proxy.receipt, http_status=proxy.status)
             assert info == dict(origin=run.origin, version=v, receipt=expected, public_verified=not error)
         print(v, fault or ('GET only' if check else 'publish'), proxy.status, error or 'OK', flush=True)
         proxy.fault = ''
         return proxy.status
+
+    def inspect(v, state, guarded=False):
+        before = proxy.posts
+        proxy.gets.clear()
+        env = dict(os.environ, TEST_CA=str(run.tmp / 'ca.pem'), TEST_MODE='inspect',
+                   TEST_RELEASE_DIR=str(run.directories[v]))
+        if guarded:
+            env.update(TEST_MODE='get', TEST_JOURNAL=str(journal))
+        result = subprocess.run([run.test, '--exact', 'publish::tests::loopback', '--ignored', '--nocapture'],
+                                cwd=run.sources[v], env=env, text=True, capture_output=True, timeout=300)
+        assert token not in result.stdout + result.stderr and proxy.posts == before
+        if state == 'missing':
+            assert result.returncode and 'HTTP 404' in result.stderr and proxy.gets == [MANIFEST]
+            print('404 blocked before POST', flush=True)
+            return
+        assert result.returncode == 0, result.stdout + result.stderr
+        report, = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
+        assert report['state'] == state and report['digest'] == run.previews[v]['digest']
+        if guarded:
+            suffix = 'remote' if state == 'published' else 'before'
+            snapshot = journal / f"{report['digest']}.{suffix}.json"
+            assert json.loads(snapshot.read_bytes()) == report
+        assert proxy.gets[:2] == [MANIFEST, '/api/v1/public/applications/fyva/releases?limit=20&offset=0']
+        print(v, 'read-only', state, len(proxy.gets), 'GET', flush=True)
 
     with serve(proxy):
         probe = subprocess.run([run.probe], capture_output=True, text=True, timeout=60,
@@ -306,14 +355,21 @@ def smoke(run, backend, token, history, A, B):
         result = subprocess.run([run.cli, 'publish', run.directories[A], '--check-only'],
                                 cwd=run.sources[A], capture_output=True, text=True, timeout=120)
         assert result.returncode and 'TLS' in result.stderr and not proxy.gets
+        proxy.fault = 'missing'
+        inspect(A, 'missing')
+        proxy.fault = ''
+        inspect(A, 'first', guarded=True)
         assert request(A, 'auth', '401') == 401
         request(A, 'redirect', '307')
-        assert request(A, 'bad-read', 'POST принят') == 201
-        assert len(proxy.gets) == 1
+        assert request(A, 'bad-read', 'Опубликовано', guarded=True) == 201
+        assert len(proxy.gets) == 5
         first = proxy.receipt
+        inspect(A, 'published', guarded=True)
+        assert recorded(A)['status'] == 'public_verified'
         request(A, check=True)
         assert request(A) == 200 and proxy.receipt == first
         print('A', first, flush=True)
+        inspect(B, 'upgrade', guarded=True)
         paths = run.audit(A, ctx, keep='mac_installer')
         client_checks(run, proxy, paths, A, ['current', 'older'])
         if run.chrome:
@@ -322,12 +378,17 @@ def smoke(run, backend, token, history, A, B):
         run.audit(A, ctx)
         assert request(B, 'hash', '422') == 422
         run.audit(A, ctx)
-        assert request(B, 'lost', 'неизвестен') == 201
+        assert request(B, 'lost', 'неизвестен', guarded=True) == 201
         second = proxy.receipt
+        inspect(B, 'published', guarded=True)
+        assert recorded(B)['status'] == 'public_verified'
+        request(B, guarded=True, skip=True)
+        print('Saved 201 before failed GET. Lost response resolved without duplicate POST.', flush=True)
         assert request(B) == 200 and proxy.receipt == second
         print('B', second, flush=True)
         assert request(B, 'notes', '409') == 409
         assert request(B, 'filename', '409') == 409
+        inspect(A, 'historical')
         paths = run.audit(B, ctx, keep='mac_package')
         client_checks(run, proxy, paths, B, ['signature', 'interrupted', 'roundtrip', 'current'])
         from fyva_mac_apply import replace

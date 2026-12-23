@@ -1,5 +1,6 @@
 //! Map only a fully verified, private native release to the Releases API.
 mod http;
+mod production;
 mod public;
 #[cfg(test)]
 mod tests;
@@ -7,6 +8,7 @@ mod tests;
 use crate::{
     artifacts::{self, Artifact},
     config::{Profile, Project},
+    native::{Delivery, production::Policy},
     plan, staging,
 };
 use anyhow::{Context, Result, ensure};
@@ -72,6 +74,8 @@ impl TryFrom<Artifact> for Upload {
 }
 
 struct Bundle {
+    plan: plan::Plan,
+    digest: String,
     dir: tempfile::TempDir,
     slug: String,
     origin: Option<String>,
@@ -86,7 +90,8 @@ impl Bundle {
         );
         let plan = plan::calculate(project)?;
         ensure!(
-            plan.test_only && plan.files.len() == 9,
+            (plan.test_only != (plan.delivery == Some(Delivery::Production)))
+                && plan.files.len() == 9,
             "Нет полного плана для текущего коммита"
         );
         ensure!(
@@ -114,6 +119,7 @@ impl Bundle {
             fs::copy(entry.path(), dir.path().join(name))?;
         }
         artifacts::verify(project, &plan, dir.path())?;
+        let digest = artifacts::digest(&dir.path().join("SHA256SUMS"))?.1;
         let (manifest, _) = artifacts::read_manifest(&dir.path().join("release.json"))?;
         // verify already compared every Spec (including names and roles) to the plan.
         let artifacts = manifest
@@ -138,16 +144,30 @@ impl Bundle {
         Ok(Self {
             dir,
             slug: manifest.application,
-            origin: plan.origin,
+            origin: plan.origin.clone(),
+            plan,
+            digest,
             release,
         })
     }
 
     fn eligible(&self) -> Result<()> {
+        ensure!(
+            env::var_os("VERUNA_PRODUCTION_CONFIG").is_none(),
+            "Отделите окружение стенда от production"
+        );
+        ensure!(
+            self.plan.delivery != Some(Delivery::Production) && self.plan.test_only,
+            "Режим --staging требует тестовый комплект стенда"
+        );
         staging::authorize(
             self.origin.as_deref(),
             env::var("VERUNA_STAGING_ORIGIN").ok().as_deref(),
         )?;
+        self.validate_release()
+    }
+
+    fn validate_release(&self) -> Result<()> {
         ensure!(
             self.release.notes.chars().count() <= 20_000
                 && !self
@@ -167,8 +187,34 @@ impl Bundle {
         Ok(())
     }
 
-    fn preview(&self, json: bool) {
-        let reason = self.eligible().err().map(|e| e.to_string());
+    fn preview(&self, project: &Project, json: bool) -> Result<()> {
+        let production = self.plan.delivery == Some(Delivery::Production);
+        let mut mac = None;
+        let mut windows = None;
+        let eligibility = if production {
+            Policy::load(project).and_then(|policy| {
+                production::environment()?;
+                let apple = policy.mac_proof(project, &self.plan, self.dir.path(), &self.digest);
+                let ms = policy.windows_proof(project, &self.plan, self.dir.path(), &self.digest);
+                mac = Some(apple.is_ok());
+                windows = Some(ms.is_ok());
+                apple?;
+                ms?;
+                self.validate_release()?;
+                production::acceptance(&policy.root)
+            })
+        } else {
+            self.eligible()
+        };
+        let reason = eligibility.err().map(|e| e.to_string());
+        let (_, kid) = crate::signing::jwk(project)?;
+        let mode = self.plan.delivery.map_or("local", |d| {
+            if d == Delivery::Production {
+                "production"
+            } else {
+                "staging"
+            }
+        });
         if json {
             let parts: Vec<_> = self
                 .release
@@ -180,49 +226,89 @@ impl Bundle {
                 "{}",
                 json!({
                     "version":self.release.version, "origin":self.origin, "application":self.slug,
+                    "delivery":mode, "test_only":self.plan.test_only, "slug":self.slug,
+                    "source_commit":self.plan.source_commit, "config_sha256":project.fingerprint,
+                    "product_id":project.identifier(), "digest":self.digest, "notes":self.release.notes,
+                    "signatures":{"jws":true, "kid":kid, "macos_distribution":mac, "windows_authenticode":windows},
                     "can_publish":reason.is_none(), "reason":reason, "release":self.release, "parts":parts,
                 })
             );
         } else {
+            println!(
+                "Режим {mode} · {} · SHA256SUMS {}",
+                self.plan.source_commit, self.digest
+            );
             println!(
                 "Предпросмотр {} {} · {}",
                 self.slug,
                 self.release.version,
                 self.origin.as_deref().unwrap_or("локально")
             );
+            println!(
+                "{}\nОбе подписи JWS проверены · kid {kid}",
+                self.release.notes
+            );
+            if production {
+                let result = |value| match value {
+                    Some(true) => "проверено",
+                    Some(false) => "нет действительного отчёта",
+                    None => "не проверено",
+                };
+                println!("Developer ID и нотариализация · {}", result(mac));
+                println!("Authenticode · {}", result(windows));
+            }
             for a in &self.release.artifacts {
-                println!("  {}  {}  {} Б", a.file, a.filename, a.size_bytes);
+                println!(
+                    "  {}  {}  {}/{}  {}  {} Б  {}",
+                    a.file,
+                    a.target,
+                    a.distribution_role,
+                    a.file_type,
+                    a.filename,
+                    a.size_bytes,
+                    a.sha256
+                );
             }
             if let Some(reason) = reason {
                 println!("Отправка запрещена. {reason}");
+            } else if production {
+                println!("Перед согласованием проверьте --check-remote и обе тестовые установки");
             } else {
                 println!("Для отправки укажите --staging");
             }
         }
+        Ok(())
     }
 }
 
-pub fn run(
-    project: &Project,
-    directory: &Path,
-    send: bool,
-    check_only: bool,
-    json: bool,
-) -> Result<()> {
+pub enum Mode {
+    Preview,
+    Staging,
+    CheckOnly,
+    Remote,
+    Production { version: String, digest: String },
+}
+
+pub fn run(project: &Project, directory: &Path, mode: Mode, json: bool) -> Result<()> {
     let bundle = Bundle::verify(project, directory)?;
     if bundle.origin.is_some() {
-        eprintln!("Только для изолированного стенда");
+        eprintln!("{}", bundle.plan.warning());
     }
-    if !send && !check_only {
-        bundle.preview(json);
+    if matches!(mode, Mode::Preview) {
+        return bundle.preview(project, json);
+    }
+    let agent = http::agent(ureq::tls::TlsConfig::default());
+    if bundle.plan.delivery == Some(Delivery::Production) || matches!(mode, Mode::Production { .. })
+    {
+        return production::run(project, &bundle, mode, &agent, json);
+    }
+    if matches!(mode, Mode::Remote) {
+        bundle.eligible()?;
+        let report = public::inspect(&agent, project, &bundle, None)?;
+        println!("{}", serde_json::to_string(&report)?);
         return Ok(());
     }
-    network(
-        &bundle,
-        send,
-        json,
-        &http::agent(ureq::tls::TlsConfig::default()),
-    )
+    network(&bundle, matches!(mode, Mode::Staging), json, &agent)
 }
 
 fn network(bundle: &Bundle, send: bool, json: bool, agent: &ureq::Agent) -> Result<()> {

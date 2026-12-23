@@ -10,6 +10,8 @@ pub fn command(project: &Project, program: impl AsRef<std::ffi::OsStr>, cwd: &Pa
     cmd.current_dir(cwd).stdin(Stdio::null());
     for name in [
         "RELEASES_TOKEN",
+        "VERUNA_PRODUCTION_CONFIG",
+        "VERUNA_STAGING_ORIGIN",
         "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",
         "CARGO_BUILD_TARGET",

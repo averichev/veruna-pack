@@ -674,6 +674,12 @@ impl Project {
                     if error.kind() == std::io::ErrorKind::NotFound
                         && config.signing.identity.as_ref() == Some(path) =>
                 {
+                    ensure!(
+                        config.native.as_ref().and_then(|n| n.delivery)
+                            != Some(crate::native::Delivery::Production),
+                        "Нет {} для production. Получите у владельца постоянные product_id и публичный ключ Ed25519, затем включите файл в коммит",
+                        path.display()
+                    );
                     return Err(missing_signing_identity(path, settings_path));
                 }
                 result => result.with_context(|| format!("Недоступен путь {}", path.display()))?,
@@ -746,20 +752,25 @@ impl Project {
             hash.update(bytes.as_deref().unwrap());
         }
         hash.update(serde_json::to_vec(&identity)?);
-        let origin = if config.native.as_ref().and_then(|n| n.delivery).is_some() {
+        let origin = if let Some(delivery) = config.native.as_ref().and_then(|n| n.delivery) {
             let app = root.join(&config.app);
             ensure!(
                 fs::read(app.join("release.toml"))? == bytes.as_deref().unwrap(),
-                "Профиль стенда должен совпадать с release.toml приложения"
+                "Профиль должен совпадать с release.toml приложения"
             );
             let updates = fs::read(app.join("release/updates.toml"))?;
-            hash.update(b"\0veruna-pack:staging:v1\0");
+            match delivery {
+                crate::native::Delivery::Staging => hash.update(b"\0veruna-pack:staging:v1\0"),
+                crate::native::Delivery::Production => {
+                    hash.update(b"\0veruna-pack:production:v1\0")
+                }
+            }
             hash.update(&updates);
             hash.update(b"\0");
             hash.update(fs::read(
                 root.join(config.signing.identity.as_ref().unwrap()),
             )?);
-            Some(crate::staging::read_origin(&updates)?)
+            Some(crate::staging::read_origin(&updates, delivery)?)
         } else {
             None
         };

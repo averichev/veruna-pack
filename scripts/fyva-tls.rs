@@ -5,14 +5,20 @@ use transport::{Https, Transport};
 use veruna_desktop_updates::{Error, Result};
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let origin = std::env::var("VERUNA_STAGING_ORIGIN")?;
+    let production = std::env::args().nth(1).as_deref() == Some("--production");
+    let origin = if production {
+        "https://app.releases.veruna.systems".to_owned()
+    } else {
+        std::env::var("VERUNA_STAGING_ORIGIN")?
+    };
     let url = url::Url::parse(&origin)?;
     if url.scheme() != "https"
         || url.origin().ascii_serialization() != origin.trim_end_matches('/')
-        || matches!(
-            url.host_str().unwrap_or("").trim_end_matches('.'),
-            "app.releases.veruna.systems" | "updates.example.test"
-        )
+        || (!production
+            && matches!(
+                url.host_str().unwrap_or("").trim_end_matches('.'),
+                "app.releases.veruna.systems" | "updates.example.test"
+            ))
     {
         return Err("Expected a canonical staging HTTPS origin".into());
     }

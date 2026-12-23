@@ -17,6 +17,9 @@ app="$work/Fyva test"
 mkdir "$app"
 git -C "$top" archive --format=tar "$commit" | tar -xf - -C "$app"
 cd "$app"
+# Never carry a publisher's endpoint or identity into the disposable test repository.
+[[ ! -L release ]] || { echo "Unexpected release symlink" >&2; exit 1; }
+rm -f -- release.toml release/updates.toml release/identity.json
 git init -q -b main
 git config user.name "VerunaPack local test"
 git config user.email "native-test@example.invalid"

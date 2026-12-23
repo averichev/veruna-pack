@@ -1,0 +1,11 @@
+# Скопируйте вне Git в защищённый каталог издателя. Все значения публичные.
+# Сверьте ключ и product_id с последней доверенной версией.
+origin = "https://app.releases.veruna.systems"
+slug = "fyva"
+product_id = "<постоянный UUID владельца>"
+kid = "<отпечаток JWK по RFC 7638>"
+config_sha256 = "<из плана проверенного коммита с утверждёнными настройками>"
+mac_team = "<Apple Team ID>"
+mac_app_sha1 = "<40 hex Developer ID Application>"
+mac_installer = "Developer ID Installer: <имя владельца> (<Apple Team ID>)"
+windows_sha1 = "<40 hex сертификата Authenticode>"

@@ -48,17 +48,27 @@ enum Action {
     },
     /// Verify an existing release using the application's pinned public key.
     Verify { directory: PathBuf },
-    /// Предпросмотр полного native-desktop. Отправка только с --staging.
+    /// Предпросмотр native-desktop. Отправка только с --staging или --production.
     Publish {
         directory: PathBuf,
         /// Проверить комплект без сети (по умолчанию).
-        #[arg(long, conflicts_with_all = ["staging", "check_only"])]
+        #[arg(long, group = "publish_mode")]
         dry_run: bool,
         /// Отправить один выпуск на изолированный стенд и проверить чтение.
-        #[arg(long, conflicts_with = "check_only")]
+        #[arg(long, group = "publish_mode")]
         staging: bool,
+        /// Опубликовать только одобренные версию и SHA-256 файла SHA256SUMS.
+        #[arg(long, group="publish_mode", requires_all=["confirm_version","confirm_sha256"])]
+        production: bool,
+        #[arg(long, requires = "production")]
+        confirm_version: Option<String>,
+        #[arg(long, requires = "production")]
+        confirm_sha256: Option<String>,
+        /// Проверить публичную историю и подготовить снимок перед отправкой.
+        #[arg(long, group = "publish_mode")]
+        check_remote: bool,
         /// Повторить только публичные GET без токена и POST.
-        #[arg(long)]
+        #[arg(long, group = "publish_mode")]
         check_only: bool,
         #[arg(long)]
         json: bool,
@@ -102,11 +112,29 @@ fn run() -> Result<()> {
         Action::Publish {
             directory,
             staging,
+            production,
+            confirm_version,
+            confirm_sha256,
+            check_remote,
             check_only,
             json,
             ..
         } => {
-            publish::run(&project, &directory, staging, check_only, json)?;
+            let mode = if production {
+                publish::Mode::Production {
+                    version: confirm_version.unwrap(),
+                    digest: confirm_sha256.unwrap(),
+                }
+            } else if staging {
+                publish::Mode::Staging
+            } else if check_remote {
+                publish::Mode::Remote
+            } else if check_only {
+                publish::Mode::CheckOnly
+            } else {
+                publish::Mode::Preview
+            };
+            publish::run(&project, &directory, mode, json)?;
         }
         Action::Verify { directory } => {
             let mut plan = plan::calculate(&project)?;

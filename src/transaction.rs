@@ -229,6 +229,10 @@ fn execute(
             builder(&staged_project, &plan, &staged, &cache, &material)?;
             artifacts::finish(&staged_project, &plan, &staged, &material)?;
             verify(&staged_project, &plan, &staged)?;
+            if plan.delivery == Some(crate::native::Delivery::Production) {
+                crate::native::production::Policy::load(project)?
+                    .audit_mac(project, &plan, &staged)?;
+            }
             for entry in fs::read_dir(&staged)? {
                 File::open(entry?.path())?.sync_all()?;
             }

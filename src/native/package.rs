@@ -202,7 +202,11 @@ pub(super) fn verify(
             files == allowed.iter().map(String::as_str).collect(),
             "Неверный состав Windows nupkg: {files:?}"
         );
-        verify_setup(installer, path)
+        verify_setup(installer, path)?;
+        if native.delivery == Some(super::Delivery::Production) {
+            windows_hashes(native, path, installer)?;
+        }
+        Ok(())
     } else {
         let mac = native.macos.as_ref().unwrap();
         let plist = pkg.read(&format!("{CONTENTS}/Info.plist"), XML_LIMIT)?;
@@ -229,10 +233,29 @@ pub(super) fn require_certificate(bytes: &[u8], name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_windows_signatures(package: &Path, setup: &Path) -> Result<()> {
-    let updater = Package::open(package)?.read("lib/app/Squirrel.exe", BINARY_LIMIT)?;
-    require_certificate(&updater, "Squirrel.exe")?;
-    require_certificate(&read_limited(setup, ARCHIVE_LIMIT)?, "Setup.exe")
+pub(super) fn windows_hashes(
+    native: &Native,
+    package: &Path,
+    setup: &Path,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut pkg = Package::open(package)?;
+    let mut files = std::collections::BTreeMap::new();
+    for name in [
+        native.windows.as_ref().unwrap().main_exe.clone(),
+        "Squirrel.exe".into(),
+        format!("{}_ExecutionStub.exe", native.pack_id),
+    ] {
+        let bytes = pkg.read(&format!("lib/app/{name}"), BINARY_LIMIT)?;
+        require_certificate(&bytes, &name)?;
+        files.insert(name, format!("{:x}", Sha256::digest(&bytes)));
+    }
+    let bytes = read_limited(setup, ARCHIVE_LIMIT)?;
+    require_certificate(&bytes, "Setup.exe")?;
+    files.insert(
+        setup.file_name().unwrap().to_string_lossy().into_owned(),
+        format!("{:x}", Sha256::digest(&bytes)),
+    );
+    Ok(files)
 }
 
 fn verify_setup(installer: &Path, path: &Path) -> Result<()> {
@@ -371,6 +394,11 @@ fn verify_pkg(
         fs::read_link(contents.join("MacOS/sq.version"))? == Path::new("../Resources/sq.version"),
         "Неверная ссылка sq.version"
     );
+    if project.config.native.as_ref().and_then(|n| n.delivery) == Some(super::Delivery::Production)
+    {
+        compare_app(&app, pkg)?;
+        return stage::codesign(project, &app);
+    }
     for file in [
         "Info.plist",
         "MacOS/UpdateMac",
@@ -385,4 +413,162 @@ fn verify_pkg(
         );
     }
     stage::codesign(project, &app)
+}
+
+// Verify the entire signed payload, including resources, without extracting the ZIP.
+fn compare_app(app: &Path, pkg: &mut Package) -> Result<()> {
+    let mut pending = vec![app.to_owned()];
+    let mut remaining: BTreeSet<_> = pkg
+        .0
+        .file_names()
+        .filter(|s| s.starts_with("lib/") && !s.ends_with('/'))
+        .map(str::to_owned)
+        .collect();
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            let path = entry.path();
+            if ty.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let name = path
+                .strip_prefix(app)?
+                .to_str()
+                .context("Имя файла .app не в UTF-8")?;
+            let mut key = format!("lib/app/{name}");
+            if ty.is_symlink() {
+                key.push_str(".__symlink");
+                ensure!(key == LINK, "Неожиданная ссылка в .app");
+            } else {
+                ensure!(
+                    ty.is_file()
+                        && pkg.read(&key, BINARY_LIMIT)? == read_limited(&path, BINARY_LIMIT)?,
+                    "Содержимое pkg и nupkg различается: {name}"
+                );
+            }
+            ensure!(remaining.remove(&key), "Лишний файл в .app: {name}");
+        }
+    }
+    ensure!(remaining.is_empty(), "Лишние файлы в nupkg");
+    Ok(())
+}
+
+#[test]
+#[ignore = "Needs a test-only Velopack release, OpenSSL and osslsigncode on PATH"]
+fn signed_setup_with_a_temporary_test_certificate() -> Result<()> {
+    use std::{io::Write, process::Command};
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("VERUNA_TEST_STAGING_DIR").context("VERUNA_TEST_STAGING_DIR")?,
+    );
+    let (release, _) = artifacts::read_manifest(&dir.join("release.json"))?;
+    ensure!(release.test_only);
+    let find = |suffix: &str| -> Result<_> {
+        let artifact = release
+            .artifacts
+            .iter()
+            .find(|f| f.os == "windows" && f.name.ends_with(suffix))
+            .context("No Windows artifact")?;
+        ensure!(Path::new(&artifact.name).components().count() == 1);
+        let path = dir.join(&artifact.name);
+        ensure!(artifacts::digest(&path)?.1 == artifact.sha256);
+        Ok(path)
+    };
+    let setup = find("-Setup.exe")?;
+    let package = find("-full.nupkg")?;
+    verify_setup(&setup, &package)?;
+    let tmp = tempfile::tempdir()?;
+    let run = |prog: &str, args: &[&str]| -> Result<()> {
+        let result = Command::new(prog)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .current_dir(tmp.path())
+            .args(args)
+            .output()?;
+        ensure!(
+            result.status.success(),
+            "{prog} failed: {} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(())
+    };
+    fs::copy(setup, tmp.path().join("input.exe"))?;
+    run(
+        "openssl",
+        &[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-x509",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=Disposable Build Test",
+            "-addext",
+            "extendedKeyUsage=codeSigning",
+            "-keyout",
+            "key.pem",
+            "-out",
+            "public.pem",
+        ],
+    )?;
+    run(
+        "osslsigncode",
+        &[
+            "sign",
+            "-certs",
+            "public.pem",
+            "-key",
+            "key.pem",
+            "-h",
+            "sha256",
+            "-in",
+            "input.exe",
+            "-out",
+            "signed.exe",
+        ],
+    )?;
+    run(
+        "osslsigncode",
+        &["verify", "-CAfile", "public.pem", "-in", "signed.exe"],
+    )?;
+    let signed = tmp.path().join("signed.exe");
+    require_certificate(&fs::read(&signed)?, "Setup")?;
+    verify_setup(&signed, &package)?;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&signed)?
+        .write_all(b"unrelated data")?;
+    assert!(verify_setup(&signed, &package).is_err());
+    Ok(())
+}
+
+#[test]
+fn signed_application_must_match_every_update_resource() -> Result<()> {
+    use std::io::Write;
+    let tmp = tempfile::tempdir()?;
+    let package = tmp.path().join("test.nupkg");
+    let mut zip = zip::ZipWriter::new(fs::File::create_new(&package)?);
+    let name = "Contents/Resources/icon.icns";
+    zip.start_file(
+        format!("lib/app/{name}"),
+        zip::write::SimpleFileOptions::default(),
+    )?;
+    zip.write_all(b"approved")?;
+    zip.finish()?;
+    let mut pkg = Package::open(&package)?;
+    let app = tmp.path().join("app");
+    fs::create_dir_all(app.join("Contents/Resources"))?;
+    assert!(compare_app(&app, &mut pkg).is_err());
+    fs::write(app.join(name), b"approved")?;
+    compare_app(&app, &mut pkg)?;
+    fs::write(app.join(name), b"replaced")?;
+    assert!(compare_app(&app, &mut pkg).is_err());
+    fs::write(app.join(name), b"approved")?;
+    fs::write(app.join("extra"), b"extra")?;
+    assert!(compare_app(&app, &mut pkg).is_err());
+    Ok(())
 }

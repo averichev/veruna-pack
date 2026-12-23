@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a disposable Releases on loopback. Only the publishing process receives a bearer."""
+"""Test a disposable Releases or audit a published release with anonymous GETs only."""
 import argparse
 import contextlib
 import hashlib
@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 import tomllib
+import uuid
 from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler, Request
 
@@ -100,7 +101,83 @@ def releases(binary, root, port, origin):
                 process.wait()
 
 
-class Run:
+def pinned_sdk(tmp, source, repository):
+    with (source / 'desktop/runtime/Cargo.toml').open('rb') as f:
+        deps = tomllib.load(f)['workspace']['dependencies']
+    rev = deps['veruna-desktop-updates']['rev']
+    sdk = tmp / 'sdk'
+    command('git', 'clone', '-q', '--no-hardlinks', '--no-checkout', repository, sdk)
+    command('git', 'checkout', '-q', '--detach', rev, cwd=sdk)
+    assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=sdk, text=True).strip() == rev
+    return sdk, cargo_binary(sdk, 'build', '--example', 'verify_fixture')
+
+
+class Audit:
+    def audit(self, v, context=None, keep=None):
+        """Independent public GETs with trusted local names and SDK identity. No redirects."""
+        host = urlsplit(self.origin)
+
+        def get(path, status=200, dest=None, size=0):
+            client = http.client.HTTPSConnection(host.hostname, host.port, context=context, timeout=60)
+            try:
+                client.request('GET', path, headers={'User-Agent': 'fyva-audit'})
+                response = client.getresponse()
+                assert response.status == status, (path, response.status)
+                if status == 307:
+                    return response.getheader('Location')
+                if dest is None:
+                    data = response.read(2 * 1024 * 1024 + 1)
+                    assert len(data) <= 2 * 1024 * 1024
+                    return json.loads(data)
+                with dest.open('xb') as f:
+                    while chunk := response.read(min(65536, size + 1)):
+                        size -= len(chunk)
+                        assert size >= 0, 'Response larger than the approved file'
+                        f.write(chunk)
+                    assert size == 0
+            finally:
+                client.close()
+
+        doc = get('/fyva/manifest.json?limit=1')
+        assert doc['schema_version'] == 2 and doc['app'] == 'fyva'
+        preview = self.previews[v]
+        paths = {}
+        seen = set()
+        names = {p['name']: p['filename'] for p in preview['parts']}
+        with tempfile.TemporaryDirectory(dir=self.tmp) as download:
+            for a in preview['release']['artifacts']:
+                role, target, fmt = a['distribution_role'], a['target'], a['file_type']
+                latest = doc['latest_by_type'][role][target]
+                assert latest['version'] == v and len(latest['artifacts']) == (1 if role == 'installer' else 2)
+                assert latest['notes'] == preview['release']['notes'].strip()
+                remote, = [f for f in latest['artifacts'] if f['format'] == fmt]
+                assert remote['purpose'] == role and remote['target'] == target
+                assert remote['size_bytes'] == a['size_bytes'] and remote['sha256'] == a['sha256']
+                identifier = uuid.UUID(remote['id'])
+                assert identifier.int and str(identifier) == remote['id'] and identifier not in seen
+                seen.add(identifier)
+                path = f"/fyva/releases/{v}/artifacts/{remote['id']}/download"
+                assert remote['download_url'] == self.origin + path
+                paths[a['file']] = path
+                if role == 'installer':
+                    assert get(f'/fyva/latest/{target}?type=installer&format={fmt}', 307) in (path, self.origin + path)
+                name = names[a['file']]
+                dest = Path(download) / name
+                get(path, dest=dest, size=a['size_bytes'])
+                assert dest.stat().st_size == a['size_bytes'] == remote['size_bytes']
+                with dest.open('rb') as f:
+                    assert hashlib.file_digest(f, 'sha256').hexdigest() == a['sha256'] == remote['sha256']
+                with (self.directories[v] / name).open('rb') as f:
+                    assert hashlib.file_digest(f, 'sha256').hexdigest() == a['sha256']
+            for os_name, part in [('macos', 'mac_update'), ('windows', 'win_update')]:
+                command(self.fixture, os_name, self.sources[v] / 'release/identity.json', Path(download) / names[part])
+            if keep:
+                (Path(download) / names[keep]).rename(self.tmp / names[keep])
+        print(f'{v} manifest, 6 downloads, both /latest redirects and both SDK signatures OK', flush=True)
+        return paths
+
+
+class Run(Audit):
     def __init__(self, args, tmp):
         self.work = args.work.resolve(strict=True)
         self.app = self.work / 'Fyva test'
@@ -136,14 +213,7 @@ class Run:
         for path in ('release/identity.json', 'release/updates.toml', 'release.toml', 'desktop/runtime/Cargo.toml'):
             assert (self.sources[A] / path).read_bytes() == (self.sources[B] / path).read_bytes()
         # Build the verifier and the TLS probe from the exact SDK used by both clients.
-        with (self.sources[A] / 'desktop/runtime/Cargo.toml').open('rb') as f:
-            deps = tomllib.load(f)['workspace']['dependencies']
-        rev = deps['veruna-desktop-updates']['rev']
-        sdk = tmp / 'sdk'
-        command('git', 'clone', '-q', '--no-hardlinks', '--no-checkout', args.sdk, sdk)
-        command('git', 'checkout', '-q', '--detach', rev, cwd=sdk)
-        assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=sdk, text=True).strip() == rev
-        self.fixture = cargo_binary(sdk, 'build', '--example', 'verify_fixture')
+        sdk, self.fixture = pinned_sdk(tmp, self.sources[A], args.sdk)
         if args.mode == 'smoke':
             self.test = cargo_binary(ROOT, 'test', '--release', '--bin', 'veruna-pack', '--no-run')
             shutil.copy(ROOT / 'scripts/fyva-tls.rs', sdk / 'examples/')
@@ -156,56 +226,6 @@ class Run:
             with (sdk / 'src/transport.rs').open('a') as f:
                 f.write('\n#[cfg(test)]\npub(crate) fn for_test(agent: ureq::Agent) -> Https { Https(agent) }\n')
             self.client_test = cargo_binary(sdk, 'test', '--lib', '--no-run')
-
-    def audit(self, v, context=None, keep=None):
-        """Independent public GETs with trusted local names and SDK identity. No redirects."""
-        host = urlsplit(self.origin)
-
-        def get(path, status=200, dest=None):
-            client = http.client.HTTPSConnection(host.hostname, host.port, context=context, timeout=60)
-            try:
-                client.request('GET', path, headers={'User-Agent': 'fyva-audit'})
-                response = client.getresponse()
-                assert response.status == status, (path, response.status)
-                if status == 307:
-                    return response.getheader('Location')
-                if dest is None:
-                    return json.loads(response.read(1048576))
-                with dest.open('xb') as f:
-                    shutil.copyfileobj(response, f)
-            finally:
-                client.close()
-
-        doc = get('/fyva/manifest.json?limit=1')
-        assert doc['schema_version'] == 2 and doc['app'] == 'fyva'
-        preview = self.previews[v]
-        paths = {}
-        names = {p['name']: p['filename'] for p in preview['parts']}
-        with tempfile.TemporaryDirectory(dir=self.tmp) as download:
-            for a in preview['release']['artifacts']:
-                role, target, fmt = a['distribution_role'], a['target'], a['file_type']
-                latest = doc['latest_by_type'][role][target]
-                assert latest['version'] == v and len(latest['artifacts']) == (1 if role == 'installer' else 2)
-                remote, = [f for f in latest['artifacts'] if f['format'] == fmt]
-                assert remote['purpose'] == role and remote['target'] == target
-                path = f"/fyva/releases/{v}/artifacts/{remote['id']}/download"
-                assert remote['download_url'] == self.origin + path
-                paths[a['file']] = path
-                if role == 'installer':
-                    assert get(f'/fyva/latest/{target}?type=installer&format={fmt}', 307) == path
-                name = names[a['file']]
-                dest = Path(download) / name
-                get(path, dest=dest)
-                assert dest.stat().st_size == a['size_bytes'] == remote['size_bytes']
-                with dest.open('rb') as f:
-                    assert hashlib.file_digest(f, 'sha256').hexdigest() == a['sha256'] == remote['sha256']
-                assert dest.read_bytes() == (self.directories[v] / name).read_bytes()
-            for os_name, part in [('macos', 'mac_update'), ('windows', 'win_update')]:
-                command(self.fixture, os_name, self.sources[A] / 'release/identity.json', Path(download) / names[part])
-            if keep:
-                (Path(download) / names[keep]).rename(self.tmp / names[keep])
-        print(f'{v} manifest, 6 downloads, both /latest redirects and both SDK signatures OK', flush=True)
-        return paths
 
     def serve(self, token):
         receipts = {}
@@ -242,11 +262,42 @@ class Run:
                     print('Independent audit failed', type(e).__name__, 'Retry check', v)
 
 
+def public_audit(args, tmp):
+    """Run from the approved Fyva checkout. No token, credentials, POST or server setup."""
+    from fyva_smoke import browser
+    directory = args.work
+    cli = cargo_binary(ROOT, 'build', '--offline', '--release', '--bin', 'veruna-pack')
+    def read(mode):
+        return json.loads(subprocess.check_output([cli, 'publish', directory, mode, '--json']))
+    preview = read('--dry-run')
+    origin = 'https://app.releases.veruna.systems'
+    assert preview['delivery'] == 'production' and preview['origin'] == origin and preview['slug'] == 'fyva'
+    remote = read('--check-remote')
+    assert remote['state'] == 'published' and preview['digest'] == remote['digest']
+    v = preview['version']
+    report = Path(os.environ['VERUNA_PRODUCTION_CONFIG']).resolve().with_name(preview['digest'] + '.site.json')
+    status = dict(version=v, digest=preview['digest'], origin=origin, status='published_unverified')
+    def save():
+        with tempfile.NamedTemporaryFile(mode='w', dir=report.parent, delete=False) as f:
+            json.dump(status, f)
+        os.replace(f.name, report)
+    save()
+    run = Audit()
+    run.origin, run.tmp = origin, tmp
+    run.previews, run.sources, run.directories = {v: preview}, {v: Path.cwd()}, {v: directory}
+    run.chrome, run.click = args.chrome, True
+    _, run.fixture = pinned_sdk(tmp, Path.cwd(), args.sdk)
+    paths = run.audit(v)
+    browser(run, None, v, paths, production=True)
+    status['status'] = 'site_verified'
+    save()
+
+
 def main():
     if not __debug__:
         raise RuntimeError('Run without python -O')
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['serve', 'smoke'])
+    parser.add_argument('mode', choices=['serve', 'smoke', 'audit'])
     parser.add_argument('work', type=Path)
     parser.add_argument('--releases', type=Path, default=ROOT.parent / 'Релизы')
     parser.add_argument('--sdk', type=Path, default=ROOT.parent / 'veruna-desktop-updates')
@@ -259,6 +310,11 @@ def main():
         parser.error('--browser-downloads requires smoke and --chrome')
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix='fyva-stage-') as tmp:
+        if args.mode == 'audit':
+            if not args.chrome:
+                parser.error('audit requires --chrome and playwright-core')
+            os.environ['CARGO_NET_OFFLINE'] = 'true'
+            return public_audit(args, Path(tmp))
         run = Run(args, Path(tmp))
         with releases(run.server, Path(tmp), args.port, run.origin) as (port, token, history):
             if args.mode == 'smoke':

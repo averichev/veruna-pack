@@ -1,5 +1,5 @@
 use super::Bundle;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use ureq::{
@@ -30,10 +30,10 @@ pub(super) fn agent(tls: ureq::tls::TlsConfig) -> Agent {
 #[derive(Deserialize, Serialize, Debug, PartialEq)]
 pub(super) struct Receipt {
     #[serde(skip_deserializing)]
-    http_status: u16,
+    pub(super) http_status: u16,
     version: String,
     status: String,
-    release_id: String,
+    pub(super) release_id: String,
     pub(super) published_at: u64,
 }
 
@@ -52,23 +52,34 @@ fn parse_receipt(code: u16, bytes: &[u8], version: &str) -> Result<Receipt> {
     Ok(r)
 }
 
-const UNKNOWN: &str = "Результат POST неизвестен. Повторите veruna-pack publish <каталог> --staging на том же коммите с теми же файлами и CHANGELOG.md, без пересборки.";
+const UNKNOWN: &str = "Результат POST неизвестен. Сначала выполните veruna-pack publish <каталог> --check-remote --json. Только при отсутствии версии повторите исходную команду с теми же файлами и CHANGELOG.md, без пересборки.";
 
 fn rejection(code: u16) -> &'static str {
     match code {
         300..=399 => "Перенаправление запрещено",
         401 => "Ошибка авторизации, проверьте RELEASES_TOKEN",
         403 => "Запрещены приложение или транспорт",
-        408 => "Истёк таймаут загрузки на сервере",
+        408 => "Таймаут сервера. Результат неизвестен. Сначала проверьте --check-remote",
         409 => "Конфликт выпуска. Остановитесь, удалённая версия сохранена",
         413 => "Превышен допустимый размер запроса или файла",
         422 => "Проверьте контрольную сумму SHA-256, размер и метаданные артефактов",
-        503 => "Хранилище занято",
-        507 => "В хранилище недостаточно места",
+        503 => "Хранилище занято. Результат неизвестен. Сначала проверьте --check-remote",
+        507 => {
+            "В хранилище недостаточно места. Результат неизвестен. Сначала проверьте --check-remote"
+        }
         500..=599 => UNKNOWN,
         _ => "Сервер отклонил публикацию",
     }
 }
+
+#[derive(Debug)]
+pub(super) struct Rejected(pub u16);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "HTTP {}. {}", self.0, rejection(self.0))
+    }
+}
+impl std::error::Error for Rejected {}
 
 fn multipart<'a>(bundle: &'a Bundle, json: &'a [u8]) -> Result<Form<'a>> {
     let mut form = Form::new().part("release", Part::bytes(json).mime_str("application/json")?);
@@ -79,6 +90,8 @@ fn multipart<'a>(bundle: &'a Bundle, json: &'a [u8]) -> Result<Form<'a>> {
 }
 
 pub(super) fn post(agent: &Agent, origin: &str, bundle: &Bundle) -> Result<Receipt> {
+    #[cfg(test)]
+    ensure!(url::Url::parse(origin)?.host_str() == Some("127.0.0.1"));
     // VarError::NotUnicode includes the raw environment value in its Display.
     let token = Zeroizing::new(
         std::env::var("RELEASES_TOKEN")
@@ -104,7 +117,7 @@ pub(super) fn post(agent: &Agent, origin: &str, bundle: &Bundle) -> Result<Recei
         })?;
     let code = response.status().as_u16();
     if !matches!(code, 200 | 201) {
-        bail!("HTTP {code}. {}", rejection(code));
+        return Err(Rejected(code).into());
     }
     let bytes = response
         .body_mut()
@@ -126,6 +139,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join("app.exe"), b"\0binary\xff")?;
         let b = Bundle {
+            plan: crate::plan::calculate(
+                &crate::test_support::Fixture::new("0.2.0", false).project(),
+            )?,
+            digest: String::new(),
             dir,
             origin: None,
             slug: "test".into(),

@@ -1,6 +1,8 @@
 use super::{Bundle, Upload};
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+mod remote;
+pub(super) use remote::inspect;
 use std::{collections::BTreeSet, fs::File, io::Read};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use ureq::Agent;
@@ -9,8 +11,20 @@ use ureq::Agent;
 struct Manifest {
     schema_version: u32,
     app: String,
-    latest_by_type: Roles,
+    latest_by_type: Current,
+    releases: Vec<Latest>,
 }
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Current {
+    Complete(Box<Roles>),
+    Empty(std::collections::BTreeMap<String, Empty>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
 
 // Derived structs reject duplicate keys for the four entries we publish.
 // Other roles and targets may exist independently on Releases.
@@ -36,7 +50,7 @@ struct Latest {
     artifacts: Vec<Remote>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Clone, PartialEq)]
 struct Remote {
     id: String,
     target: String,
@@ -45,7 +59,9 @@ struct Remote {
     size_bytes: u64,
     sha256: String,
     download_url: String,
-    signed_metadata: Option<serde::de::IgnoredAny>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed_metadata: Option<String>,
+    filename: Option<String>,
 }
 
 impl Roles {
@@ -80,11 +96,17 @@ impl Roles {
 }
 
 fn get(agent: &Agent, url: &str) -> Result<ureq::Body> {
+    #[cfg(test)]
+    ensure!(url::Url::parse(url)?.host_str() == Some("127.0.0.1"));
     let response = agent
         .get(url)
         .header("Accept-Encoding", "identity")
         .call()
         .map_err(|_| anyhow::anyhow!("Ошибка сети или TLS при GET"))?;
+    ensure!(
+        response.status().as_u16() != 404,
+        "HTTP 404. Проверьте в панели Releases наличие приложения, статус active, видимость public и доступность файлов"
+    );
     ensure!(
         response.status().as_u16() == 200,
         "GET вернул HTTP {}, перенаправления запрещены",
@@ -117,6 +139,20 @@ fn compare(body: ureq::Body, bundle: &Bundle, upload: &Upload) -> Result<()> {
     Ok(())
 }
 
+fn manifest(agent: &Agent, origin: &str, slug: &str) -> Result<Manifest> {
+    let bytes = get(agent, &format!("{origin}/{slug}/manifest.json?limit=1"))?
+        .with_config()
+        .limit(1024 * 1024)
+        .read_to_vec()?;
+    let manifest: Manifest = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("Неполный или неоднозначный манифест Releases"))?;
+    ensure!(
+        manifest.schema_version == 2 && manifest.app == slug,
+        "Неверная схема или приложение"
+    );
+    Ok(manifest)
+}
+
 pub(super) fn check(
     agent: &Agent,
     origin: &str,
@@ -125,21 +161,14 @@ pub(super) fn check(
 ) -> Result<()> {
     let slug = &bundle.slug;
     let version = &bundle.release.version;
-    let bytes = get(agent, &format!("{origin}/{slug}/manifest.json?limit=1"))?
-        .with_config()
-        .limit(1024 * 1024)
-        .read_to_vec()?;
-    let manifest: Manifest = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("Неполный или неоднозначный манифест Releases"))?;
-    ensure!(
-        manifest.schema_version == 2 && manifest.app == *slug,
-        "Неверная схема или приложение"
-    );
-    manifest.latest_by_type.validate_time(receipt_time)?;
+    let Current::Complete(roles) = manifest(agent, origin, slug)?.latest_by_type else {
+        anyhow::bail!("Выпуск не найден")
+    };
+    roles.validate_time(receipt_time)?;
     let mut ids = BTreeSet::new();
     let mut downloads = Vec::new();
     for a in &bundle.release.artifacts {
-        let latest = manifest.latest_by_type.latest(a)?;
+        let latest = roles.latest(a)?;
         ensure!(
             latest.version == *version
                 && latest.notes == bundle.release.notes.trim()

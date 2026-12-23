@@ -181,7 +181,8 @@ if packer == "real":
 
 vp("build", "--platform", "all", failure="--windows-stage")
 for field, value in [("source_commit", "f" * 40), ("version", "1.0.0"), ("target", "windows-arm64"),
-                     ("file_name", "FYVA.EXE"), ("size_bytes", 1), ("sha256", "0" * 64)]:
+                     ("file_name", "FYVA.EXE"), ("size_bytes", 1), ("sha256", "0" * 64),
+                     ("config_sha256", "a" * 64), ("delivery", "production")]:
     prepare(p, **{field: value})
     build(failure="stage.json" if field != "size_bytes" else "размер")
 prepare(p)
@@ -272,14 +273,33 @@ build("macos")
 check(mac)
 vp("publish", repo / mac["release_dir"], "--staging", failure="Отсутствуют файлы")
 exe.parent.mkdir(parents=True)
-prepare(second)
+prepare(second, delivery=second["delivery"], config_sha256=second["config_sha256"])
 build(mode="certificate")
 saved = check(second)
 directory2 = repo / second["release_dir"]
 manifest = json.loads(saved["release.json"])
 assert manifest["delivery"] == "staging" and manifest["origin"] == origin
+record = runpy.run_path(str(here.parents[1] / "scripts/fyva-installed.py"))["staging_record"]
+win_package = directory2 / "Fyva-0.2.2-win-x64-full.nupkg"
+assert record(win_package, "0.2.2", "win32")["source_commit"] == second["source_commit"]
+try:
+    record(win_package, "0.2.2", "darwin")
+    raise AssertionError("Wrong platform accepted")
+except ValueError:
+    pass
 preview = json.loads(vp("publish", directory2, "--json"))
 assert preview["can_publish"] and preview["origin"] == origin
+assert preview["digest"] == digest(saved["SHA256SUMS"]) and preview["signatures"]["jws"]
+assert preview["config_sha256"] == manifest["config_sha256"] == second["config_sha256"]
+send = ["--production", "--confirm-version", second["version"], "--confirm-sha256", preview["digest"]]
+vp("publish", directory2, *send, failure="delivery=production")
+env["VERUNA_PRODUCTION_CONFIG"] = str(work / "absent.toml")
+vp("publish", directory2, "--staging", failure="Отделите окружение")
+del env["VERUNA_PRODUCTION_CONFIG"]
+setup = directory2 / "Fyva-win-x64-Setup.exe"
+setup.write_bytes(saved[setup.name] + b"bad")
+vp("publish", directory2, *send, failure=setup.name)
+setup.write_bytes(saved[setup.name])
 assert preview["release"]["notes"] == saved["CHANGELOG.md"].decode()
 assert [p["name"] for p in preview["parts"]] == [
     "mac_installer", "mac_package", "mac_update", "win_installer", "win_package", "win_update"]
@@ -327,3 +347,24 @@ for file in (repo / "releases").rglob("*"):
     if file.is_file():
         blob = file.read_bytes()
         assert all(secret.encode() not in blob for secret in (password, private, token)), file
+
+# Test only the plan and the Windows preflight. There is no issuer, token or network.
+del env["VERUNA_STAGING_ORIGIN"]
+raw = (here.parents[1] / "examples/fyva.release.toml").read_text()
+(repo / "release.toml").write_text(raw.replace("[native]", "[native]\ndelivery='production'"))
+updates.write_text('origin = "https://app.releases.veruna.systems"\n')
+shutil.copy(repo / "identity.json", repo / "release/identity.json")
+git("add", "release")
+commit("fix: production profile test")
+prod = plan()
+assert prod["delivery"] == "production" and not prod.get("test_only")
+assert prod["config_sha256"] != second["config_sha256"]
+script = (here.parents[1] / "examples/fyva-windows-stage.ps1").read_text()
+preflight = script.split("@'\n", 1)[1].split("\n'@", 1)[0]
+for modifications in [{}, {"config_sha256": second["config_sha256"]}, {"delivery": "staging"},
+                      {"origin": origin}, {"test_only": True}]:
+    path = work / "prod plan.json"
+    path.write_text(json.dumps({**prod, **modifications}))
+    proc = subprocess.run([sys.executable, "-I", "-", path], cwd=repo, input=preflight,
+                          capture_output=True, text=True, timeout=10)
+    assert proc.returncode == int(bool(modifications)), proc.stderr

@@ -5,6 +5,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -58,12 +59,31 @@ def mapped_executable(pid, exe):
     return result.returncode == 0 and f'p{pid}'.encode() in result.stdout.splitlines()
 
 
+def staging_record(package, version, platform):
+    """Require the checked B package from the same test release on both hosts."""
+    manifest = json.loads(package.with_name('release.json').read_bytes())
+    target = {'darwin': 'macos', 'win32': 'windows'}[platform]
+    with package.open('rb') as f:
+        digest = hashlib.file_digest(f, 'sha256').hexdigest()
+    matches = [a for a in manifest['artifacts'] if a['os'] == target and a['name'] == package.name
+               and a['roles'] == ['archive'] and a['sha256'] == digest and a['size_bytes'] == package.stat().st_size]
+    if (manifest.get('delivery') != 'staging' or manifest.get('test_only') is not True
+            or manifest['version'] != version or manifest['application'] != 'fyva' or len(matches) != 1):
+        raise ValueError('Expected the verified staging package for this platform')
+    return dict(delivery='staging', source_commit=manifest['source_commit'],
+                config_sha256=manifest['config_sha256'], package_sha256=digest)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('version', choices=['0.2.0', '0.2.1'])
+    parser.add_argument('version')
     parser.add_argument('package', type=Path, help='Full nupkg from a separately verified release')
     parser.add_argument('--after', type=int, help='PID of the previous running instance')
+    parser.add_argument('--staging', action='store_true', help='Bind the VM result to the adjacent staging release.json')
     args = parser.parse_args()
+    if not re.fullmatch(r'(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}', args.version) or \
+            any(int(x) > 65535 for x in args.version.split('.')):
+        parser.error('Expected a stable version X.Y.Z')
     if args.after is not None and args.after <= 0:
         parser.error('Expected a positive PID')
     if sys.platform == 'darwin':
@@ -75,6 +95,7 @@ def main():
         exe = Path(os.environ['LOCALAPPDATA']) / 'Fyva/current' / relative
     else:
         sys.exit('Use a clean Mac or Windows test machine')
+    record = staging_record(args.package, args.version, sys.platform) if args.staging else {}
     with ZipFile(args.package) as package:
         expected = hashlib.sha256(package.read('lib/app/' + relative)).digest()
     end = time.monotonic() + 120
@@ -98,7 +119,8 @@ def main():
             or hashlib.sha256(exe.read_bytes()).digest() != expected
             or (sys.platform == 'darwin' and not mapped_executable(pid, exe))):
         sys.exit('Unexpected version or unstable process count')
-    print(json.dumps(dict(pid=pid, path=str(actual), version=args.version, sha256=expected.hex())))
+    print(json.dumps(dict(pid=pid, after=args.after, platform=sys.platform,
+                          path=str(actual), version=args.version, sha256=expected.hex(), **record)))
 
 
 if __name__ == '__main__':

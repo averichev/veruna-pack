@@ -38,12 +38,17 @@ llvm-readobj --coff-imports fyva.exe > "imports-$v.txt"
 if grep -Eiq 'Name: (VCRUNTIME|MSVCP|MSVCR|ucrtbase|api-ms-win-crt-).*\.dll' "imports-$v.txt"; then
     echo "Unexpected dynamic CRT" >&2; exit 1
 fi
-python3 - "$work/Cross $v" "$v" "$commit" <<'PY'
+if [[ -n ${FYVA_CROSS_TEST_SIGNER:-} ]]; then
+    "$FYVA_CROSS_TEST_SIGNER" "$cache/fyva.exe"
+fi
+python3 - "$work/Cross $v" "$v" "$commit" "$work/$v.json" <<'PY'
 import hashlib, json, pathlib, sys
 out = pathlib.Path(sys.argv[1])
 (out / 'payload').mkdir(parents=True)
 data = pathlib.Path('fyva.exe').read_bytes()
+plan = json.load(open(sys.argv[4]))
 (out / 'payload/fyva.exe').write_bytes(data)
 (out / 'stage.json').write_text(json.dumps(dict(source_commit=sys.argv[3], version=sys.argv[2],
+    delivery=plan['delivery'], config_sha256=plan['config_sha256'],
     target='windows-x86_64', file_name='fyva.exe', size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())))
 PY

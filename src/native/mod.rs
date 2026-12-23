@@ -2,11 +2,12 @@
 //! and their signed description leave the transaction's private work directory.
 mod build;
 mod package;
+pub(crate) mod production;
 mod stage;
 mod update;
 
 pub use build::build;
-pub use update::{sign, verify};
+pub use update::{described_commit, sign, verify};
 
 use crate::{
     artifacts,
@@ -23,6 +24,7 @@ use std::{
 #[serde(rename_all = "lowercase")]
 pub enum Delivery {
     Staging,
+    Production,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -79,6 +81,12 @@ fn windows_name(value: &str) -> bool {
 
 impl Native {
     pub fn validate(&self, targets: &[Target]) -> Result<()> {
+        if self.delivery == Some(Delivery::Production) {
+            ensure!(
+                targets.len() == 2 && self.macos.is_some() && self.windows.is_some(),
+                "Production требует macOS Universal и Windows x64"
+            );
+        }
         ensure!(name(&self.pack_id), "Некорректный native.pack_id");
         for t in targets {
             ensure!(

@@ -1,4 +1,4 @@
-// Optional browser regression for fyva-releases.py smoke. No external origins.
+// Smoke uses only loopback. The explicit read-only audit pins the public origin.
 'use strict';
 const assert = require('node:assert/strict');
 const {createHash} = require('node:crypto');
@@ -6,17 +6,26 @@ const fs = require('node:fs');
 const {chromium} = require('playwright-core');
 
 async function main() {
-  const {site, base, paths, preview} = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const {site, base, paths, preview, production} = JSON.parse(fs.readFileSync(0, 'utf8'));
   const origins = new Set([new URL(site).origin, new URL(base).origin]);
-  for (const origin of origins) assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.match(site, /^http:\/\/127\.0\.0\.1:\d+\/$/);
+  if (production === true) assert.equal(base, 'https://app.releases.veruna.systems');
+  else assert.match(base, /^http:\/\/127\.0\.0\.1:\d+$/);
   const browser = await chromium.launch({
     executablePath: process.argv[2], chromiumSandbox: true, headless: true,
     args: ['--disable-background-networking'],
   });
   try {
     const context = await browser.newContext({acceptDownloads: true, serviceWorkers: 'block'});
-    await context.route('**/*', route =>
-      origins.has(new URL(route.request().url()).origin) ? route.continue() : route.abort());
+    await context.route('**/*', route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (request.method() !== 'GET' || !origins.has(url.origin)) return route.abort();
+      const headers = request.headers();
+      delete headers.cookie;
+      delete headers.authorization;
+      return route.continue({headers});
+    });
     const page = await context.newPage();
     await page.goto(site);
     const panel = page.locator('#downloads[data-state="ready"]');

@@ -15,6 +15,8 @@ use std::{
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Plan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<crate::native::Delivery>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,6 +130,29 @@ fn next_version(root: &Path, base: &Version, impact: u8) -> Result<(Version, Str
             return Ok((version, bump.into()));
         }
     }
+}
+
+// Catch obvious mistakes before printing a preview. The owner still reviews the public text.
+pub(crate) fn check_notes(notes: &str) -> Result<()> {
+    let text = notes.to_ascii_lowercase();
+    ensure!(
+        ![
+            "-----begin ",
+            "bearer ",
+            "releases_token=",
+            "fyva_signing_key=",
+            "fyva_key_passphrase=",
+            "file://",
+            "://localhost",
+            "://127.",
+            ".internal/",
+            ".local/"
+        ]
+        .iter()
+        .any(|marker| text.contains(marker)),
+        "Проверьте источник CHANGELOG.md. Обнаружен признак секрета или внутренней ссылки"
+    );
+    Ok(())
 }
 
 pub fn calculate(project: &Project) -> Result<Plan> {
@@ -244,10 +269,20 @@ pub fn calculate(project: &Project) -> Result<Plan> {
             }
         }
     }
+    let delivery = project.config.native.as_ref().and_then(|n| n.delivery);
+    if delivery == Some(crate::native::Delivery::Production) {
+        check_notes(&changelog)?;
+    }
     let mut plan = Plan {
-        delivery: project.config.native.as_ref().and_then(|n| n.delivery),
+        config_sha256: project
+            .config
+            .native
+            .as_ref()
+            .map(|_| project.fingerprint.clone()),
+        delivery,
         origin: project.origin.clone(),
-        test_only: project.config.native.is_some(),
+        test_only: project.config.native.is_some()
+            && delivery != Some(crate::native::Delivery::Production),
         source_commit: sha,
         previous_tag: previous.map(|(_, t, _)| t.clone()),
         tag,
@@ -264,7 +299,9 @@ pub fn calculate(project: &Project) -> Result<Plan> {
 
 impl Plan {
     pub fn warning(&self) -> &'static str {
-        if self.delivery.is_some() {
+        if self.delivery == Some(crate::native::Delivery::Production) {
+            "Production. Отправка требует явного подтверждения версии и SHA-256."
+        } else if self.delivery.is_some() {
             "Только для изолированного стенда"
         } else {
             "Тестовый комплект native-desktop. Не устанавливать и не публиковать."
@@ -290,11 +327,11 @@ impl Plan {
             self.source_commit,
             self.previous_tag.as_deref().unwrap_or("нет")
         );
-        if self.test_only {
+        if self.test_only || self.delivery.is_some() {
             output.push_str(self.warning());
             output.push('\n');
             if let Some(origin) = &self.origin {
-                output.push_str(&format!("Адрес стенда: {origin}\n"));
+                output.push_str(&format!("Адрес Releases: {origin}\n"));
             }
         }
         if let Some(version) = &self.version {
