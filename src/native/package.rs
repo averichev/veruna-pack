@@ -2,7 +2,9 @@ use super::{BINARY_LIMIT, Mac, Native, read_limited, stage};
 use crate::{
     artifacts,
     config::{Project, Target},
-    inspect, process,
+    inspect,
+    plan::Plan,
+    process,
 };
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -173,10 +175,11 @@ pub(super) fn verify(
     project: &Project,
     native: &Native,
     target: &Target,
-    version: &str,
+    plan: &Plan,
     path: &Path,
     installer: &Path,
 ) -> Result<()> {
+    let version = &plan.version.as_ref().unwrap().to_string();
     let mut pkg = Package::open(path)?;
     let spec = pkg.nuspec(native, target, version)?;
     if target.os == "windows" {
@@ -203,7 +206,7 @@ pub(super) fn verify(
             "Неверный состав Windows nupkg: {files:?}"
         );
         verify_setup(installer, path)?;
-        if native.delivery == Some(super::Delivery::Production) {
+        if native.delivery == Some(super::Delivery::Production) && !plan.local_windows() {
             windows_hashes(native, path, installer)?;
         }
         Ok(())

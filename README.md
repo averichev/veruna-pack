@@ -3,7 +3,7 @@
 `veruna-pack build` определяет версию по локальной истории Git и тегам,
 собирает frontend и дистрибутивы выбранных платформ на Mac, подписывает обновления
 и сохраняет комплект с changelog. После проверки ставит локальный аннотированный
-тег на собранный коммит. Исключение — [отдельная сборка macOS из production-профиля](#отдельная-сборка-macos-из-production-профиля).
+тег на собранный коммит. Исключение — [отдельная сборка macOS или Windows из production-профиля](#отдельная-сборка-macos-или-windows-из-production-профиля).
 Для работы подходят и репозитории без `origin`.
 Профили вызывают инструменты сборки напрямую. Ни сборка, ни тег, ни
 `verify` не отправляют выпуск. Для двухплатформенной тестовой сборки Фывы
@@ -584,9 +584,30 @@ cargo test --locked --test native -- --ignored
 `VERUNA_TEST_MACOS_IDENTITY` с 40-значным отпечатком тестового сертификата
 и запустите `cargo test --locked --test native -- --include-ignored`.
 
-## Отдельная сборка macOS из production-профиля
+## Отдельная сборка macOS или Windows из production-профиля
 
-В каталоге Фывы выберите macOS в меню `veruna-pack build` или выполните
+В каталоге Фывы выберите Windows или macOS в меню `veruna-pack build`.
+Для Windows на Mac можно сразу выполнить
+
+```sh
+veruna-pack plan --platform windows --json
+veruna-pack build --platform windows
+veruna-pack verify "releases/<версия>-windows-x86_64" --platform windows
+```
+
+Для кросс-сборки установите Rust с целью `x86_64-pc-windows-msvc`, LLVM,
+`lld-link` и `cargo-xwin`. Заранее подготовьте кэш Windows SDK и CRT x64.
+Без `--windows-stage` VerunaPack запускает `native.macos.stage_script` из снимка
+Git с `--stage` и `VERUNA_TARGET=windows-x86_64`. Скрипт должен выдать только
+`fyva.exe`. Проверяются архитектура, ресурсы версии и полный пакет внутри Setup.
+В этом режиме установщик не подписан Authenticode. Запуск EXE проверяйте на Windows.
+
+Явный `--windows-stage` всегда имеет приоритет. Если заданы `VERUNA_WINDOWS_SIGNER`
+или `VERUNA_PRODUCTION_CONFIG`, нужны настройки издателя, адаптер подписи и
+проверенный подписанный вход Windows. Общая сборка `--platform all` по-прежнему
+требует вход Windows и все проверки издателя.
+
+Для macOS выполните
 
 ```sh
 veruna-pack plan --platform macos --json
@@ -594,21 +615,22 @@ veruna-pack build --platform macos
 veruna-pack verify "releases/<версия>-macos-universal" --platform macos
 ```
 
-Для первой сборки нужны [зависимости runtime и vpk](docs/fyva-production.md).
-Версию и каталог берите из плана. В комплекте шесть файлов. Приложение
-использует постоянные UUID, ключ и адрес Releases. Подпись Ed25519 описания
-обновления обязательна. Сохраняется подпись приложения из `--stage`.
-Без настроек распространения PKG собирается без Developer ID Installer и
-нотариализации. Система может отклонить установку. Для общей поставки
-соберите обе платформы заново с [настройками издателя](docs/fyva-production.md).
+Сохраняется подпись приложения Mac из `--stage`. По умолчанию PKG собирается
+без Developer ID Installer и нотариализации. Система может отклонить установку.
+Если заданы `VERUNA_PRODUCTION_CONFIG`, `VERUNA_MACOS_INSTALLER_IDENTITY` или
+`VERUNA_MACOS_NOTARY_PROFILE`, обязательны все настройки подписи Mac и проверки
+Apple. Ошибка подписи останавливает сборку macOS.
+
+Для обеих платформ нужны [зависимости runtime и vpk](docs/fyva-production.md).
+Версию и каталог берите из плана. В отдельном комплекте шесть файлов.
+Приложение использует постоянные UUID, ключ и адрес Releases.
+Подпись Ed25519 описания обновления обязательна.
 
 В плане и `release.json` отдельного комплекта указаны `delivery = production`,
 `publication_blocked = true` и `tag = null`. Команда не занимает тег общего
 выпуска. Повторный запуск проверяет уже сохранённые файлы. Отправка через
-`publish` запрещена. Если заданы `VERUNA_PRODUCTION_CONFIG`,
-`VERUNA_MACOS_INSTALLER_IDENTITY` или `VERUNA_MACOS_NOTARY_PROFILE`,
-обязательны все настройки подписи Mac и проверки Apple. Ошибка подписи
-останавливает сборку. Для отдельной macOS не нужен вход Windows.
+`publish` запрещена. Для общей поставки соберите обе платформы заново с
+[настройками издателя](docs/fyva-production.md).
 
 ## Стабильный выпуск Фывы
 

@@ -355,7 +355,8 @@ raw = (here.parents[1] / "examples/fyva.release.toml").read_text()
 (repo / "release.toml").write_text(raw.replace("[native]", "[native]\ndelivery='production'"))
 updates.write_text('origin = "https://app.releases.veruna.systems"\n')
 shutil.copy(repo / "identity.json", repo / "release/identity.json")
-git("add", "release")
+shutil.copy(here / "pe.py", repo / "pe.py")
+git("add", "release", "pe.py")
 commit("fix: production profile test")
 prod = plan()
 assert prod["delivery"] == "production" and not prod.get("test_only")
@@ -370,37 +371,56 @@ for modifications in [{}, {"config_sha256": second["config_sha256"]}, {"delivery
                           capture_output=True, text=True, timeout=10)
     assert proc.returncode == int(bool(modifications)), proc.stderr
 
-# The separate Mac build must never become the two-OS release or reserve its tag.
+# Neither single-platform build may become the two-OS release or reserve its tag.
 mac = plan("macos")
-assert mac["publication_blocked"] and mac["delivery"] == "production" and mac["tag"] is None
-assert mac["origin"] == prod["origin"] and mac["source_commit"] == prod["source_commit"]
-assert len(mac["files"]) == 6 and len(prod["files"]) == 9
+win = plan("windows")
+assert win["release_dir"] == f"releases/{prod['version']}-windows-x86_64"
+assert "Production для Windows" in vp("plan", "--platform", "windows")
+for single in (mac, win):
+    assert single["publication_blocked"] and single["delivery"] == "production" and single["tag"] is None
+    assert single["origin"] == prod["origin"] and single["source_commit"] == prod["source_commit"]
+    assert len(single["files"]) == 6 and len(prod["files"]) == 9
 env.update(PATH=original_path, FYVA_SIGNING_KEY=test_key, FYVA_KEY_PASSPHRASE=password)
 tools.mkdir()
 shutil.copy(here / "tools.py", tools / "vpk")
 (tools / "vpk").chmod(0o755)
 build(failure="VERUNA_PRODUCTION_CONFIG")
+vp("build", "--platform", "all", failure="VERUNA_PRODUCTION_CONFIG")
+env["VERUNA_WINDOWS_SIGNER"] = "/missing"
+vp("build", "--platform", "windows", failure="VERUNA_PRODUCTION_CONFIG")
+del env["VERUNA_WINDOWS_SIGNER"]
 env["VERUNA_MACOS_NOTARY_PROFILE"] = "requested"
 build("macos", failure="VERUNA_PRODUCTION_CONFIG")
 del env["VERUNA_MACOS_NOTARY_PROFILE"]
 env["VERUNA_PRODUCTION_CONFIG"] = str(work / "missing.toml")
 build("macos", failure="missing.toml")
+vp("build", "--platform", "windows", failure="missing.toml")
 del env["VERUNA_PRODUCTION_CONFIG"]
+exe.parent.mkdir(parents=True)
+prepare(win, config_sha256="0" * 64, delivery="production")
+build("windows", failure="stage.json")
+prepare(win, config_sha256=win["config_sha256"], delivery="production")
+build("windows", failure="Windows Setup", mode="setup")
+shutil.rmtree(stage)
+vp("build", "--platform", "windows", failure="VERSIONINFO", mode="windows-version")
+vp("build", "--platform", "windows", failure="состав", mode="windows-extra")
+vp("build", "--platform", "windows")
 build("macos")
-component = repo / mac["release_dir"]
 assert not (repo / prod["release_dir"]).exists()
-assert sorted(f.name for f in component.iterdir()) == mac["files"]
-meta = json.loads((component / "release.json").read_bytes())
-assert meta["delivery"] == "production" and meta["publication_blocked"] and meta["tag"] is None
-assert len(meta["artifacts"]) == 3 and not meta.get("test_only")
 del env["FYVA_SIGNING_KEY"], env["FYVA_KEY_PASSPHRASE"]
 shutil.rmtree(tools)
-vp("verify", component)
-build("macos")
-assert prod == plan() and prod["tag"] not in git("tag").splitlines()
-vp("publish", component, "--dry-run", failure="Отдельную сборку")
-vp("publish", component, "--production", "--confirm-version", prod["version"], "--confirm-sha256",
-   digest((component / "SHA256SUMS").read_bytes()), failure="Отдельную сборку")
-meta["publication_blocked"] = False
-(component / "release.json").write_text(json.dumps(meta))
-vp("verify", component, failure="publication_blocked")
+for platform, single in [("windows", win), ("macos", mac)]:
+    component = repo / single["release_dir"]
+    assert sorted(f.name for f in component.iterdir()) == single["files"]
+    meta = json.loads((component / "release.json").read_bytes())
+    assert meta["delivery"] == "production" and meta["publication_blocked"] and meta["tag"] is None
+    assert len(meta["artifacts"]) == 3 and not meta.get("test_only")
+    vp("verify", component)
+    vp("build", "--platform", platform)
+    assert prod == plan() and prod["tag"] not in git("tag").splitlines()
+    vp("publish", component, "--dry-run", failure="Отдельную сборку")
+    vp("publish", component, "--production", "--confirm-version", prod["version"], "--confirm-sha256",
+       digest((component / "SHA256SUMS").read_bytes()), failure="Отдельную сборку")
+    meta["publication_blocked"] = False
+    (component / "release.json").write_text(json.dumps(meta))
+    vp("verify", component, failure="publication_blocked")

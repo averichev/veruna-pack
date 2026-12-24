@@ -122,7 +122,7 @@ impl Bundle {
         let (manifest, _) = artifacts::read_manifest(&dir.path().join("release.json"))?;
         ensure!(
             !manifest.publication_blocked,
-            "Отдельную сборку macOS публиковать нельзя. Нужен полный выпуск для двух ОС."
+            "Отдельную сборку публиковать нельзя. Нужен полный выпуск для двух ОС."
         );
         artifacts::verify(project, &plan, dir.path())?;
         let digest = artifacts::digest(&dir.path().join("SHA256SUMS"))?.1;

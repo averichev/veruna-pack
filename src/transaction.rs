@@ -229,7 +229,7 @@ fn execute(
             builder(&staged_project, &plan, &staged, &cache, &material)?;
             artifacts::finish(&staged_project, &plan, &staged, &material)?;
             verify(&staged_project, &plan, &staged)?;
-            if crate::native::production::requires_audit(&plan) {
+            if !plan.local_windows() && crate::native::production::requires_policy(&plan) {
                 crate::native::production::Policy::load(project)?
                     .audit_mac(project, &plan, &staged)?;
             }

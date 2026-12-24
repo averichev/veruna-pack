@@ -40,9 +40,10 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Build, verify and atomically save the release, then finish its Git tag.
+    /// Собрать и проверить выпуск. Отдельная цель native-desktop в production не создаёт тег.
     Build {
         /// Каталог stage.json и payload из доверенной Windows-сборки native-desktop.
+        /// Для отдельной локальной сборки production без него используется скрипт на Mac.
         #[arg(long, value_name = "DIR")]
         windows_stage: Option<PathBuf>,
     },

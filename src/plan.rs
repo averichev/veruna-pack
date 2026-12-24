@@ -300,8 +300,14 @@ pub fn calculate(project: &Project) -> Result<Plan> {
 }
 
 impl Plan {
+    pub fn local_windows(&self) -> bool {
+        self.publication_blocked && self.platforms == ["windows-x86_64"]
+    }
+
     pub fn warning(&self) -> &'static str {
-        if self.publication_blocked {
+        if self.local_windows() {
+            "Production для Windows. Отдельная сборка без тега. Публикация запрещена."
+        } else if self.publication_blocked {
             "Production для macOS. Отдельная сборка без тега. Публикация запрещена."
         } else if self.delivery == Some(crate::native::Delivery::Production) {
             "Production. Отправка требует явного подтверждения версии и SHA-256."
@@ -318,9 +324,9 @@ impl Plan {
             .iter()
             .map(|t| format!("{}-{}", t.os, t.arch))
             .collect();
-        // A Mac-only build must not reserve the version of the two-platform release.
-        self.publication_blocked = self.delivery == Some(crate::native::Delivery::Production)
-            && self.platforms == ["macos-universal"];
+        // A single platform must not reserve the version of the two-platform release.
+        self.publication_blocked =
+            self.delivery == Some(crate::native::Delivery::Production) && self.platforms.len() == 1;
         if let Some(version) = &self.version {
             self.tag = (!self.publication_blocked).then(|| format!("v{version}"));
             self.release_dir =

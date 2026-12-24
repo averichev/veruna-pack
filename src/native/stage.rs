@@ -1,4 +1,4 @@
-use super::{BINARY_LIMIT, Mac, Windows, read_limited};
+use super::{BINARY_LIMIT, Mac, Native, Windows, read_limited};
 use crate::{
     artifacts,
     config::{Project, Target},
@@ -241,28 +241,36 @@ fn check_version(project: &Project, exe: &Path, version: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn macos(
+pub(super) fn local(
     project: &Project,
-    settings: &Mac,
+    native: &Native,
     version: &str,
     target: &Target,
     output: &Path,
     cache: &Path,
 ) -> Result<PathBuf> {
+    let settings = native.macos.as_ref().context("Нет скрипта сборки на Mac")?;
     let app = project.root.join(&project.config.app);
     let script = app.join(&settings.stage_script);
     artifacts::regular(&script)?;
     fs::create_dir(output)?;
     fs::create_dir_all(cache)?;
+    let platform = format!("{}-{}", target.os, target.arch);
     process::run(
         process::command(project, &script, &app)
             .arg("--stage")
             .env("VERUNA_RELEASE_VERSION", version)
-            .env("VERUNA_TARGET", "macos-universal")
+            .env("VERUNA_TARGET", &platform)
             .env("VERUNA_OUTPUT_DIR", output)
             .env("CARGO_TARGET_DIR", cache),
-        "подготовка macOS Universal",
+        &format!("подготовка {platform}"),
     )?;
+    if target.os == "windows" {
+        let exe = &native.windows.as_ref().unwrap().main_exe;
+        only(output, &[exe])?;
+        windows_exe(&read_limited(&output.join(exe), BINARY_LIMIT)?, version)?;
+        return Ok(output.to_owned());
+    }
     only(output, &[&settings.bundle])?;
     let bundle = output.join(&settings.bundle);
     for dir in ["", "Contents", "Contents/MacOS", "Contents/Resources"] {

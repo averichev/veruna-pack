@@ -28,12 +28,19 @@ def run(*cmd, **kwargs):
 
 
 def stage():
-    assert args == ["--stage"] and env["VERUNA_TARGET"] == "macos-universal"
+    assert args == ["--stage"]
     assert Path.cwd().name == "source" and not Path(".git").exists()
     out, cache = map(Path, (env["VERUNA_OUTPUT_DIR"], env["CARGO_TARGET_DIR"]))
     assert out.is_absolute() and cache.is_absolute() and not list(out.iterdir())
     assert cache != out and ".git" in cache.parts
     version = env["VERUNA_RELEASE_VERSION"]
+    if env["VERUNA_TARGET"] == "windows-x86_64":
+        from pe import pe
+        (out / "fyva.exe").write_bytes(pe("9.8.7" if mode == "windows-version" else version))
+        if mode == "windows-extra":
+            (out / "extra").touch()
+        return
+    assert env["VERUNA_TARGET"] == "macos-universal"
     with (cache / "versions").open("a") as log:
         print(version, file=log)
     app = out / "Fyva.app"

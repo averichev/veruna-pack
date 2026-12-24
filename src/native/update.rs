@@ -121,7 +121,7 @@ pub fn verify(
         project,
         native,
         target,
-        &data.version,
+        plan,
         &directory.join(data.package.file_name),
         &directory.join(data.installer.file_name),
     )

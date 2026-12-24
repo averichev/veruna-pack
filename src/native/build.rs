@@ -52,34 +52,31 @@ pub fn build(
     windows_stage: Option<&Path>,
 ) -> Result<()> {
     eprintln!("veruna-pack: {}", plan.warning());
-    if plan.publication_blocked {
-        ensure!(
-            matches!(project.targets(), [t] if t.os == "macos") && windows_stage.is_none(),
-            "Для отдельной сборки macOS не указывайте --windows-stage"
-        );
-    } else if plan.delivery == Some(super::Delivery::Production) {
-        ensure!(
-            project.targets().len() == 2,
-            "Для production выберите --platform macos или --platform all"
-        );
-    }
-    let issuer = if super::production::requires_audit(plan) {
+    let has_windows = project.targets().iter().any(|t| t.os == "windows");
+    ensure!(
+        has_windows || windows_stage.is_none(),
+        "Для отдельной сборки macOS не указывайте --windows-stage"
+    );
+    let issuer = if super::production::requires_policy(plan) {
         let policy = super::production::Policy::load(project)?;
         policy.check_build_env(project)?;
         Some(policy)
     } else {
         if plan.publication_blocked {
-            eprintln!(
-                "veruna-pack: PKG без Developer ID Installer и нотариализации. Подпись обновления Ed25519 обязательна."
-            );
+            let warning = if has_windows {
+                "Установщик Windows без подписи Authenticode."
+            } else {
+                "PKG без Developer ID Installer и нотариализации."
+            };
+            eprintln!("veruna-pack: {warning} Подпись обновления Ed25519 обязательна.");
         }
         None
     };
     let version = plan.version.as_ref().unwrap().to_string();
     let work = output.parent().unwrap();
-    let windows = if project.targets().iter().any(|t| t.os == "windows") {
-        let path =
-            windows_stage.context("Для новой Windows-сборки укажите --windows-stage <каталог>")?;
+    // An explicit Windows input is always checked before running any build scripts.
+    // Only an unpublished, unsigned Windows-only build can use the host script.
+    let windows = if let Some(path) = windows_stage {
         Some(stage::windows(
             native.windows.as_ref().unwrap(),
             plan,
@@ -87,18 +84,22 @@ pub fn build(
             &work.join("windows"),
         )?)
     } else {
+        ensure!(
+            !has_windows || (plan.local_windows() && issuer.is_none()),
+            "Для новой Windows-сборки укажите --windows-stage <каталог>"
+        );
         None
     };
     preflight(project)?;
     for target in project.targets() {
         let input = match &windows {
             Some(path) if target.os == "windows" => path.clone(),
-            _ => stage::macos(
+            _ => stage::local(
                 project,
-                native.macos.as_ref().unwrap(),
+                native,
                 &version,
                 target,
-                &work.join("macos"),
+                &work.join(&target.os),
                 &cache.join("native-desktop"),
             )?,
         };
