@@ -16,6 +16,7 @@ pub fn build(
     project: &mut Project,
     ask_platform: bool,
     windows_stage: Option<&Path>,
+    from_head: bool,
 ) -> Result<()> {
     ensure!(
         windows_stage.is_none() || project.config.native.is_some(),
@@ -29,6 +30,7 @@ pub fn build(
     execute(
         project,
         ask_platform,
+        from_head,
         |snapshot, plan, output, cache, material| {
             profiles::run(snapshot, plan, output, cache, material, windows_stage)
         },
@@ -70,8 +72,8 @@ fn require_lock(
     }
 }
 
-fn unchanged(project: &Project, expected: &Plan) -> Result<()> {
-    git::clean(project)?;
+fn unchanged(project: &Project, expected: &Plan, from_head: bool) -> Result<()> {
+    git::check_tree(project, from_head.then_some(&expected.source_commit))?;
     let reloaded = project.reload_at(project.root.clone())?;
     ensure!(
         reloaded.fingerprint == project.fingerprint,
@@ -81,6 +83,7 @@ fn unchanged(project: &Project, expected: &Plan) -> Result<()> {
     ensure!(
         actual.source_commit == expected.source_commit
             && actual.previous_tag == expected.previous_tag
+            && actual.previous_build == expected.previous_build
             && actual.tag == expected.tag
             && actual.version == expected.version
             && actual.release_dir == expected.release_dir
@@ -151,6 +154,7 @@ fn prepare_output_dir(root: &Path, relative: &Path) -> Result<PathBuf> {
 fn execute(
     project: &mut Project,
     ask_platform: bool,
+    from_head: bool,
     builder: impl Fn(&Project, &Plan, &Path, &Path, &Material) -> Result<()>,
     verify: impl Fn(&Project, &Plan, &Path) -> Result<()>,
 ) -> Result<()> {
@@ -175,32 +179,48 @@ fn execute(
         format_args!("Для {description} уже запущен veruna-pack build"),
     )?;
 
+    if ask_platform {
+        project.prompt_platform()?;
+    }
     let publication = locks.join("publish.lock");
-    let mut plan = {
+    let plan = {
         let lock = open_lock(&publication)?;
         lock.lock_shared()?;
         let _held = HeldLock(lock);
         plan::calculate(project)?
     };
+    ensure!(
+        !from_head || plan.publication_blocked,
+        "--from-head доступен только для отдельной локальной сборки macOS или Windows из production-профиля"
+    );
     if plan.version.is_none() {
+        if let Some(build) = &plan.previous_build {
+            println!(
+                "Нового выпуска нет\nПоследняя локальная сборка: {} ({})",
+                build.version, build.source_commit
+            );
+            return Ok(());
+        }
         println!(
             "Нового выпуска нет\n{}",
             current_release_status(project, plan.previous_tag.as_deref())
         );
         return Ok(());
     }
-    git::clean(project)?;
-    if ask_platform {
-        project.prompt_platform()?;
-        plan.set_targets(project);
+    if from_head {
+        eprintln!(
+            "veruna-pack: сборка из коммита {}. Незакоммиченные изменения не войдут в комплект.",
+            plan.source_commit
+        );
     }
+    git::check_tree(project, from_head.then_some(&plan.source_commit))?;
     let relative = plan.release_dir.as_ref().unwrap();
     let output = prepare_output_dir(&project.root, relative.parent().unwrap())?;
     let destination = project.root.join(relative);
     if destination.try_exists()? {
         verify(project, &plan, &destination)
             .map_err(|error| release_conflict(project, &plan, &destination, error))?;
-        finalize(project, &plan, &publication, &destination, None)?;
+        finalize(project, &plan, &publication, &destination, None, from_head)?;
     } else {
         // Private keys are loaded only for a new build; verification/recovery needs public keys only.
         let material = Material::load(project)?;
@@ -237,7 +257,14 @@ fn execute(
                 File::open(entry?.path())?.sync_all()?;
             }
             File::open(&staged)?.sync_all()?;
-            finalize(project, &plan, &publication, &destination, Some(&staged))
+            finalize(
+                project,
+                &plan,
+                &publication,
+                &destination,
+                Some(&staged),
+                from_head,
+            )
         })();
         if let Err(error) = result {
             if !staged.exists() {
@@ -282,12 +309,13 @@ fn finalize(
     publication: &Path,
     destination: &Path,
     staged: Option<&Path>,
+    from_head: bool,
 ) -> Result<()> {
     // Recheck the plan, publish the directory and set the shared tag as one critical section.
     let lock = open_lock(publication)?;
     lock.lock()?;
     let _held = HeldLock(lock);
-    unchanged(project, plan)?;
+    unchanged(project, plan, from_head)?;
     if let Some(staged) = staged {
         ensure!(
             !destination.try_exists()?,
@@ -420,7 +448,7 @@ mod tests {
         builder: impl Fn(&Project, &Plan, &Path, &Path, &Material) -> Result<()>,
         verify: impl Fn(&Project, &Plan, &Path) -> Result<()>,
     ) -> Result<()> {
-        super::execute(&mut project.clone(), false, builder, verify)
+        super::execute(&mut project.clone(), false, false, builder, verify)
     }
 
     #[test]
@@ -512,6 +540,7 @@ mod tests {
         super::execute(
             &mut project,
             true,
+            false,
             |snapshot, plan, out, cache, key| {
                 assert_eq!(snapshot.targets(), &config.targets[..1]);
                 assert_eq!(plan.platforms, ["windows-x86_64"]);
@@ -530,7 +559,7 @@ mod tests {
         assert!(verify_transaction(&all, &all_plan, &partial).is_err());
         execute(&all, fake_build, verify_transaction)?;
         verify_transaction(&all, &all_plan, &f.release())?;
-        all.select_release_directory(&partial, "0.3.0")?;
+        all.select_release_directory(&partial)?;
         verify_transaction(&all, &plan::calculate(&all)?, &partial)?;
         assert_eq!(fs::read(partial.join("SHA256SUMS"))?, sums);
         assert_eq!(f.git(&["rev-parse", "v0.3.0"]), tag);
@@ -618,7 +647,7 @@ mod tests {
         let mut detected =
             Project::discover_profile(&f.root, Selection::default(), Some(&partial))?;
         assert_eq!(detected.config.slug, "client");
-        detected.select_release_directory(&partial, "0.3.0")?;
+        detected.select_release_directory(&partial)?;
         assert_eq!(detected.platform, windows.platform);
         for (project, directory) in [
             (&server, f.release()),
@@ -749,7 +778,7 @@ mod tests {
                 )
             });
             let first_cache = first_cache.recv_timeout(timeout)?;
-            let busy = build(&mut duplicate, false, None).unwrap_err();
+            let busy = build(&mut duplicate, false, None, false).unwrap_err();
             assert!(
                 busy.to_string().contains("Для группы batch уже запущен"),
                 "{busy:#}"
@@ -774,7 +803,7 @@ mod tests {
         let partial = console.root.join(builds[2].1);
         let mut detected =
             Project::discover_profile(&f.root, Selection::default(), Some(&partial))?;
-        detected.select_release_directory(&partial, "0.3.0")?;
+        detected.select_release_directory(&partial)?;
         assert_eq!(detected.config.slug, console.config.slug);
         assert_eq!(detected.platform, windows.platform);
         assert!(
@@ -1226,7 +1255,7 @@ mod tests {
         let legacy = open_lock(&git::common_dir(&f.root)?.join("veruna-pack.lock"))?;
         legacy.try_lock()?;
         assert!(
-            build(&mut p, true, None)
+            build(&mut p, true, None, false)
                 .unwrap_err()
                 .to_string()
                 .contains("предыдущей версии")

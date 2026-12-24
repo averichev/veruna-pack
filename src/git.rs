@@ -135,11 +135,33 @@ pub fn tag_commit(root: &Path, tag: &str) -> Result<Option<String>> {
 }
 
 pub fn clean(project: &Project) -> Result<()> {
+    check_tree(project, None)
+}
+
+// Keep the output directory reserved even if changes are staged locally.
+// For an explicit HEAD build, check the tree that git archive will read.
+pub fn check_tree(project: &Project, committed: Option<&str>) -> Result<()> {
     let tracked = bytes(&project.root, &["ls-files", "-z", "--", "releases"])?;
     ensure!(
         tracked.is_empty(),
         "releases/ должен содержать только выходные файлы и не отслеживаться Git"
     );
+    let modes = if let Some(sha) = committed {
+        ensure!(
+            bytes(&project.root, &["ls-tree", sha, "--", "releases"])?.is_empty(),
+            "В коммите {sha} каталог releases/ отслеживается Git"
+        );
+        read(&project.root, &["ls-tree", "-r", sha])?
+    } else {
+        read(&project.root, &["ls-files", "--stage"])?
+    };
+    ensure!(
+        !modes.lines().any(|s| s.starts_with("160000 ")),
+        "Git submodules пока не поддерживаются: требуется самодостаточный checkout"
+    );
+    if committed.is_some() {
+        return Ok(());
+    }
     let mut args = vec![
         "status".to_owned(),
         "--porcelain=v1".into(),
@@ -158,11 +180,6 @@ pub fn clean(project: &Project) -> Result<()> {
         status.is_empty(),
         "Исходники изменены или есть неотслеживаемые файлы. Закоммитьте их перед сборкой.\n{}",
         String::from_utf8_lossy(&status).replace('\0', "\n")
-    );
-    let modes = read(&project.root, &["ls-files", "--stage"])?;
-    ensure!(
-        !modes.lines().any(|s| s.starts_with("160000 ")),
-        "Git submodules пока не поддерживаются: требуется самодостаточный checkout"
     );
     Ok(())
 }

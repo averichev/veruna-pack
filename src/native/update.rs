@@ -60,12 +60,12 @@ struct File {
 fn payload(
     project: &Project,
     native: &Native,
-    plan: &Plan,
+    version: &str,
+    source_commit: &str,
     directory: &Path,
     target: &Target,
 ) -> Result<(Payload, String)> {
-    let version = plan.version.as_ref().unwrap().to_string();
-    let names = native.names(project, &version, target);
+    let names = native.names(project, version, target);
     let measure = |file_name: String| -> Result<File> {
         let (size_bytes, sha256) = artifacts::digest(&directory.join(&file_name))?;
         Ok(File {
@@ -80,8 +80,8 @@ fn payload(
             product_id: project.identifier().into(),
             slug: project.config.slug.clone(),
             pack_id: native.pack_id.clone(),
-            version,
-            source_commit: plan.source_commit.clone(),
+            version: version.into(),
+            source_commit: source_commit.into(),
             target: format!("{}-{}", target.protocol_os(), target.arch),
             channel: native.channel(target).to_owned(),
             package: measure(names.package)?,
@@ -98,11 +98,51 @@ pub fn sign(
     directory: &Path,
     key: &SigningKey,
 ) -> Result<()> {
+    let version = plan.version.as_ref().unwrap().to_string();
     for target in project.targets() {
-        let (data, name) = payload(project, native, plan, directory, target)?;
+        let (data, name) = payload(
+            project,
+            native,
+            &version,
+            &plan.source_commit,
+            directory,
+            target,
+        )?;
         let jws = signing::sign_compact(project, TYPE, &data, key)?;
         artifacts::write_json(&directory.join(name), &Envelope { jws })?;
     }
+    Ok(())
+}
+
+// Checking a local predecessor needs the signed commit and file hashes only.
+// Planning must not unpack or run an installer.
+fn verified_payload(
+    project: &Project,
+    native: &Native,
+    version: &str,
+    source_commit: &str,
+    directory: &Path,
+    target: &Target,
+) -> Result<Payload> {
+    let (data, name) = payload(project, native, version, source_commit, directory, target)?;
+    let envelope: Envelope = serde_json::from_slice(&read_limited(&directory.join(name), 8192)?)?;
+    signing::verify_compact(project, TYPE, &data, &envelope.jws)?;
+    Ok(data)
+}
+
+pub(super) fn check_build(
+    project: &Project,
+    saved: &artifacts::Manifest,
+    directory: &Path,
+) -> Result<()> {
+    verified_payload(
+        project,
+        project.config.native.as_ref().unwrap(),
+        &saved.version,
+        &saved.source_commit,
+        directory,
+        project.platform.as_ref().unwrap(),
+    )?;
     Ok(())
 }
 
@@ -113,10 +153,15 @@ pub fn verify(
     directory: &Path,
     target: &Target,
 ) -> Result<()> {
-    let (data, name) = payload(project, native, plan, directory, target)?;
-    let envelope: Envelope = serde_json::from_slice(&read_limited(&directory.join(name), 8192)?)?;
     // Authenticate the bytes before asking any system tool to decode the installer.
-    signing::verify_compact(project, TYPE, &data, &envelope.jws)?;
+    let data = verified_payload(
+        project,
+        native,
+        &plan.version.as_ref().unwrap().to_string(),
+        &plan.source_commit,
+        directory,
+        target,
+    )?;
     package::verify(
         project,
         native,

@@ -581,7 +581,7 @@ impl Project {
         }
     }
 
-    pub fn select_release_directory(&mut self, directory: &Path, version: &str) -> Result<()> {
+    pub fn select_release_directory(&mut self, directory: &Path) -> Result<()> {
         let directory = directory
             .canonicalize()
             .with_context(|| format!("Недоступен каталог выпуска {}", directory.display()))?;
@@ -595,7 +595,10 @@ impl Project {
                 .config
                 .targets
                 .iter()
-                .find(|t| t.release_name(version) == name)
+                .find(|t| {
+                    name.strip_suffix(&t.release_name(""))
+                        .is_some_and(|version| stable_version(version).is_ok())
+                })
                 .cloned();
         }
         Ok(())

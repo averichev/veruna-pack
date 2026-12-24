@@ -412,7 +412,8 @@ shutil.rmtree(tools)
 for platform, single in [("windows", win), ("macos", mac)]:
     component = repo / single["release_dir"]
     assert sorted(f.name for f in component.iterdir()) == single["files"]
-    meta = json.loads((component / "release.json").read_bytes())
+    metadata = (component / "release.json").read_bytes()
+    meta = json.loads(metadata)
     assert meta["delivery"] == "production" and meta["publication_blocked"] and meta["tag"] is None
     assert len(meta["artifacts"]) == 3 and not meta.get("test_only")
     vp("verify", component)
@@ -424,3 +425,27 @@ for platform, single in [("windows", win), ("macos", mac)]:
     meta["publication_blocked"] = False
     (component / "release.json").write_text(json.dumps(meta))
     vp("verify", component, failure="publication_blocked")
+    (component / "release.json").write_bytes(metadata)
+
+# Another fix advances each local version even though the full release is still pending.
+git("commit", "--allow-empty", "-qm", "fix: incremental build")
+next_mac = plan("macos")
+assert next_mac["version"] == "0.2.4" and plan()["version"] == "0.2.3"
+assert next_mac["previous_build"] == dict(version=mac["version"], source_commit=mac["source_commit"])
+assert "production profile test" not in next_mac["changelog"]
+assert "incremental build" in next_mac["changelog"]
+env.update(FYVA_SIGNING_KEY=test_key, FYVA_KEY_PASSPHRASE=password)
+tools.mkdir()
+shutil.copy(here / "tools.py", tools / "vpk")
+(tools / "vpk").chmod(0o755)
+script = repo / "run.sh"
+script.write_text("#!/bin/sh\nexit 98\n")
+build("macos", failure="Закоммитьте")
+vp("build", "--from-head", "--platform", "all", failure="только для отдельной")
+vp("build", "--from-head", "--platform", "macos")
+vp("verify", repo / next_mac["release_dir"])
+assert plan("macos") == next_mac and "v0.2.4" not in git("tag").splitlines()
+assert "exit 98" in script.read_text()
+del env["FYVA_SIGNING_KEY"], env["FYVA_KEY_PASSPHRASE"]
+shutil.rmtree(tools)
+vp("build", "--from-head", "--platform", "macos")

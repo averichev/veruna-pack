@@ -55,6 +55,8 @@ pub struct Manifest {
     pub cli_version: String,
     pub source_commit: String,
     pub previous_tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_build: Option<crate::native::LocalBuild>,
     pub tag: Option<String>,
     pub config_sha256: String,
     pub artifacts: Vec<Artifact>,
@@ -284,6 +286,7 @@ pub fn finish(
         cli_version: env!("CARGO_PKG_VERSION").into(),
         source_commit: plan.source_commit.clone(),
         previous_tag: plan.previous_tag.clone(),
+        previous_build: plan.previous_build.clone(),
         tag: plan.tag.clone(),
         config_sha256: project.fingerprint.clone(),
         artifacts,
@@ -392,7 +395,11 @@ pub fn verify_using(
     ensure!(
         fs::read_to_string(directory.join("CHANGELOG.md"))? == plan.changelog,
         "CHANGELOG.md не соответствует диапазону Git {}..{}",
-        plan.previous_tag.as_deref().unwrap_or("начало истории"),
+        plan.previous_build
+            .as_ref()
+            .map(|b| b.source_commit.as_str())
+            .or(plan.previous_tag.as_deref())
+            .unwrap_or("начало истории"),
         plan.source_commit
     );
     let (manifest, _) = saved?;
@@ -413,6 +420,7 @@ pub fn verify_using(
             "version": plan.version.as_ref().map(ToString::to_string),
             "source_commit": plan.source_commit,
             "previous_tag": plan.previous_tag,
+            "previous_build": plan.previous_build,
             "tag": plan.tag,
             "config_sha256": project.fingerprint,
             "delivery": plan.delivery,

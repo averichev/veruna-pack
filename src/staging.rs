@@ -83,6 +83,7 @@ pub fn check_sources(project: &Project, commit: &str) -> Result<()> {
             .unwrap_or(Path::new("release.toml"))
             .to_owned(),
         app.join("release.toml"),
+        app.join("Cargo.toml"),
         project.config.signing.identity.clone().unwrap(),
         app.join("release/updates.toml"),
     ];

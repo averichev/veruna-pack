@@ -27,6 +27,8 @@ pub struct Plan {
     pub publication_blocked: bool,
     pub source_commit: String,
     pub previous_tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_build: Option<crate::native::LocalBuild>,
     pub tag: Option<String>,
     pub version: Option<Version>,
     pub release_dir: Option<PathBuf>,
@@ -188,10 +190,22 @@ pub fn calculate(project: &Project) -> Result<Plan> {
             "Версия тега на HEAD не выше предыдущего достижимого релиза"
         );
     }
-    let base = previous.map(|(v, _, _)| v).unwrap_or(&project.base_version);
-    let range = previous
+    let delivery = project.config.native.as_ref().and_then(|n| n.delivery);
+    let publication_blocked =
+        delivery == Some(crate::native::Delivery::Production) && project.platform.is_some();
+    let mut base = previous.map(|(v, _, _)| v).unwrap_or(&project.base_version);
+    let mut range = previous
         .map(|(_, _, commit)| format!("{commit}..{sha}"))
         .unwrap_or_else(|| sha.clone());
+    let (previous_build, existing_version) = if publication_blocked && at_head.is_none() {
+        crate::native::local_history(project, &sha, &range, base)?
+    } else {
+        (None, None)
+    };
+    if let Some(build) = &previous_build {
+        base = &build.version;
+        range = format!("{}..{sha}", build.source_commit);
+    }
     let log = git::bytes(
         &project.root,
         &["log", "--reverse", "--format=%H%x00%B%x00", &range],
@@ -248,6 +262,12 @@ pub fn calculate(project: &Project) -> Result<Plan> {
         let (version, bump) = next_version(&project.root, base, impact)?;
         (Some(version), Some(bump))
     };
+    if let Some(existing) = existing_version {
+        ensure!(
+            version.as_ref() == Some(&existing),
+            "Версия локальной сборки {existing} для {sha} не соответствует истории изменений"
+        );
+    }
     if project.config.native.is_some()
         && let Some(v) = &version
     {
@@ -270,7 +290,6 @@ pub fn calculate(project: &Project) -> Result<Plan> {
             }
         }
     }
-    let delivery = project.config.native.as_ref().and_then(|n| n.delivery);
     if delivery == Some(crate::native::Delivery::Production) {
         check_notes(&changelog)?;
     }
@@ -286,8 +305,9 @@ pub fn calculate(project: &Project) -> Result<Plan> {
             && delivery != Some(crate::native::Delivery::Production),
         source_commit: sha,
         previous_tag: previous.map(|(_, t, _)| t.clone()),
+        previous_build,
         tag: None,
-        publication_blocked: false,
+        publication_blocked,
         version,
         release_dir: None,
         bump,
@@ -318,15 +338,12 @@ impl Plan {
         }
     }
 
-    pub fn set_targets(&mut self, project: &Project) {
+    fn set_targets(&mut self, project: &Project) {
         self.platforms = project
             .targets()
             .iter()
             .map(|t| format!("{}-{}", t.os, t.arch))
             .collect();
-        // A single platform must not reserve the version of the two-platform release.
-        self.publication_blocked =
-            self.delivery == Some(crate::native::Delivery::Production) && self.platforms.len() == 1;
         if let Some(version) = &self.version {
             self.tag = (!self.publication_blocked).then(|| format!("v{version}"));
             self.release_dir =
@@ -341,6 +358,12 @@ impl Plan {
             self.source_commit,
             self.previous_tag.as_deref().unwrap_or("нет")
         );
+        if let Some(build) = &self.previous_build {
+            output.push_str(&format!(
+                "Предыдущая локальная сборка: {} ({})\n",
+                build.version, build.source_commit
+            ));
+        }
         if self.test_only || self.delivery.is_some() {
             output.push_str(self.warning());
             output.push('\n');

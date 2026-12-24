@@ -42,6 +42,9 @@ enum Action {
     },
     /// Собрать и проверить выпуск. Отдельная цель native-desktop в production не создаёт тег.
     Build {
+        /// Собрать отдельную локальную платформу из HEAD, оставив незакоммиченные правки за пределами сборки.
+        #[arg(long)]
+        from_head: bool,
         /// Каталог stage.json и payload из доверенной Windows-сборки native-desktop.
         /// Для отдельной локальной сборки production без него используется скрипт на Mac.
         #[arg(long, value_name = "DIR")]
@@ -105,10 +108,14 @@ fn run() -> Result<()> {
                 print!("{}", plan.display());
             }
         }
-        Action::Build { windows_stage } => transaction::build(
+        Action::Build {
+            windows_stage,
+            from_head,
+        } => transaction::build(
             &mut project,
             args.platform.is_none(),
             windows_stage.as_deref(),
+            from_head,
         )?,
         Action::Publish {
             directory,
@@ -138,13 +145,10 @@ fn run() -> Result<()> {
             publish::run(&project, &directory, mode, json)?;
         }
         Action::Verify { directory } => {
-            let mut plan = plan::calculate(&project)?;
-            if args.platform.is_none()
-                && let Some(version) = &plan.version
-            {
-                project.select_release_directory(&directory, &version.to_string())?;
-                plan.set_targets(&project);
+            if args.platform.is_none() {
+                project.select_release_directory(&directory)?;
             }
+            let plan = plan::calculate(&project)?;
             artifacts::verify(&project, &plan, &directory)?;
             if plan.delivery.is_some() {
                 eprintln!("{}", plan.warning());

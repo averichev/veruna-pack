@@ -1,12 +1,14 @@
 //! Native stages are inputs to Velopack. Only the two final files per platform
 //! and their signed description leave the transaction's private work directory.
 mod build;
+mod history;
 mod package;
 pub(crate) mod production;
 mod stage;
 mod update;
 
 pub use build::build;
+pub use history::{LocalBuild, local_history};
 pub use update::{described_commit, sign, verify};
 
 use crate::{
