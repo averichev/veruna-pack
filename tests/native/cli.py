@@ -385,14 +385,16 @@ tools.mkdir()
 shutil.copy(here / "tools.py", tools / "vpk")
 (tools / "vpk").chmod(0o755)
 build(failure="VERUNA_PRODUCTION_CONFIG")
-vp("build", "--platform", "all", failure="VERUNA_PRODUCTION_CONFIG")
 env["VERUNA_WINDOWS_SIGNER"] = "/missing"
+vp("build", "--platform", "all", failure="VERUNA_PRODUCTION_CONFIG")
 vp("build", "--platform", "windows", failure="VERUNA_PRODUCTION_CONFIG")
 del env["VERUNA_WINDOWS_SIGNER"]
 env["VERUNA_MACOS_NOTARY_PROFILE"] = "requested"
+vp("build", "--platform", "all", failure="VERUNA_PRODUCTION_CONFIG")
 build("macos", failure="VERUNA_PRODUCTION_CONFIG")
 del env["VERUNA_MACOS_NOTARY_PROFILE"]
 env["VERUNA_PRODUCTION_CONFIG"] = str(work / "missing.toml")
+vp("build", "--platform", "all", failure="missing.toml")
 build("macos", failure="missing.toml")
 vp("build", "--platform", "windows", failure="missing.toml")
 del env["VERUNA_PRODUCTION_CONFIG"]
@@ -404,11 +406,16 @@ build("windows", failure="Windows Setup", mode="setup")
 shutil.rmtree(stage)
 vp("build", "--platform", "windows", failure="VERSIONINFO", mode="windows-version")
 vp("build", "--platform", "windows", failure="состав", mode="windows-extra")
-vp("build", "--platform", "windows")
-build("macos")
+# Local "all" completes both targets from the same commit, with a resumable first output.
+vp("build", "--platform", "all", failure="VERSIONINFO", mode="windows-version")
+assert not (repo / win["release_dir"]).exists()
+mac_sums = (repo / mac["release_dir"] / "SHA256SUMS").read_bytes()
+vp("build", "--platform", "all", mode="app-version")
+assert (repo / mac["release_dir"] / "SHA256SUMS").read_bytes() == mac_sums
 assert not (repo / prod["release_dir"]).exists()
 del env["FYVA_SIGNING_KEY"], env["FYVA_KEY_PASSPHRASE"]
 shutil.rmtree(tools)
+vp("build")
 for platform, single in [("windows", win), ("macos", mac)]:
     component = repo / single["release_dir"]
     assert sorted(f.name for f in component.iterdir()) == single["files"]
@@ -441,11 +448,14 @@ shutil.copy(here / "tools.py", tools / "vpk")
 script = repo / "run.sh"
 script.write_text("#!/bin/sh\nexit 98\n")
 build("macos", failure="Закоммитьте")
-vp("build", "--from-head", "--platform", "all", failure="только для отдельной")
-vp("build", "--from-head", "--platform", "macos")
+vp("build", "--from-head", "--platform", "all", "--windows-stage", stage, failure="только для локальных")
+next_win = plan("windows")
+vp("build", "--from-head", "--platform", "all")
 vp("verify", repo / next_mac["release_dir"])
+vp("verify", repo / next_win["release_dir"])
 assert plan("macos") == next_mac and "v0.2.4" not in git("tag").splitlines()
 assert "exit 98" in script.read_text()
 del env["FYVA_SIGNING_KEY"], env["FYVA_KEY_PASSPHRASE"]
 shutil.rmtree(tools)
 vp("build", "--from-head", "--platform", "macos")
+vp("build", "--from-head", "--platform", "all")

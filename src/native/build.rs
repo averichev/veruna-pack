@@ -57,7 +57,7 @@ pub fn build(
         has_windows || windows_stage.is_none(),
         "Для отдельной сборки macOS не указывайте --windows-stage"
     );
-    let issuer = if super::production::requires_policy(plan) {
+    let issuer = if super::production::requires_policy(project, plan) {
         let policy = super::production::Policy::load(project)?;
         policy.check_build_env(project)?;
         Some(policy)

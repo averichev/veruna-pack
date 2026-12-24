@@ -40,13 +40,13 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Собрать и проверить выпуск. Отдельная цель native-desktop в production не создаёт тег.
+    /// Собрать и проверить выпуск. В локальном режиме native-desktop «Все платформы» собирает macOS и Windows без тега.
     Build {
-        /// Собрать отдельную локальную платформу из HEAD, оставив незакоммиченные правки за пределами сборки.
+        /// Собрать локальные комплекты из HEAD, оставив незакоммиченные правки за пределами сборки.
         #[arg(long)]
         from_head: bool,
         /// Каталог stage.json и payload из доверенной Windows-сборки native-desktop.
-        /// Для отдельной локальной сборки production без него используется скрипт на Mac.
+        /// Без этого параметра и настроек распространения production собирает Windows на Mac.
         #[arg(long, value_name = "DIR")]
         windows_stage: Option<PathBuf>,
     },

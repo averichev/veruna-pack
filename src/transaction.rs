@@ -2,6 +2,7 @@ use crate::{
     artifacts, build as profiles,
     config::{Project, ReleaseLayout},
     git,
+    native::{Delivery, production},
     plan::{self, Plan},
     signing::Material,
 };
@@ -31,6 +32,7 @@ pub fn build(
         project,
         ask_platform,
         from_head,
+        windows_stage,
         |snapshot, plan, output, cache, material| {
             profiles::run(snapshot, plan, output, cache, material, windows_stage)
         },
@@ -151,10 +153,45 @@ fn prepare_output_dir(root: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(directory)
 }
 
+// One application lock covers both local builds. Each target has its own version,
+// output directory and atomic commit, just like a single-platform invocation.
+struct BuildSession {
+    publication: PathBuf,
+    cache: PathBuf,
+    material: Option<Material>,
+    from_head: bool,
+}
+
+fn build_plans(project: &Project, windows_stage: Option<&Path>) -> Result<Vec<(Project, Plan)>> {
+    let local_all = project.platform.is_none()
+        && project.config.native.as_ref().and_then(|n| n.delivery) == Some(Delivery::Production)
+        && windows_stage.is_none()
+        && !production::distribution_requested(project);
+    if !local_all {
+        return Ok(vec![(project.clone(), plan::calculate(project)?)]);
+    }
+
+    let head = git::head(&project.root)?;
+    let mut plans = Vec::new();
+    for target in project.targets() {
+        let mut selected = project.clone();
+        selected.select_platform(&target.os)?;
+        let plan = plan::calculate(&selected)?;
+        ensure!(plan.publication_blocked, "Ожидается локальная сборка");
+        ensure!(
+            plan.source_commit == head,
+            "Коммит изменился во время расчёта версий. Повторите build."
+        );
+        plans.push((selected, plan));
+    }
+    Ok(plans)
+}
+
 fn execute(
     project: &mut Project,
     ask_platform: bool,
     from_head: bool,
+    windows_stage: Option<&Path>,
     builder: impl Fn(&Project, &Plan, &Path, &Path, &Material) -> Result<()>,
     verify: impl Fn(&Project, &Plan, &Path) -> Result<()>,
 ) -> Result<()> {
@@ -182,16 +219,42 @@ fn execute(
     if ask_platform {
         project.prompt_platform()?;
     }
-    let publication = locks.join("publish.lock");
-    let plan = {
-        let lock = open_lock(&publication)?;
+    let mut session = BuildSession {
+        publication: locks.join("publish.lock"),
+        cache: common.join("veruna-pack-cache").join(scope),
+        material: None,
+        from_head,
+    };
+    let plans = {
+        let lock = open_lock(&session.publication)?;
         lock.lock_shared()?;
         let _held = HeldLock(lock);
-        plan::calculate(project)?
+        build_plans(project, windows_stage)?
     };
+    let multiple = plans.len() > 1;
+    for (selected, plan) in plans {
+        if multiple {
+            eprintln!(
+                "veruna-pack: локальная сборка {}",
+                plan.platforms.join(", ")
+            );
+        }
+        run_plan(&mut session, &selected, plan, &builder, &verify)?;
+    }
+    Ok(())
+}
+
+fn run_plan(
+    session: &mut BuildSession,
+    project: &Project,
+    plan: Plan,
+    builder: &impl Fn(&Project, &Plan, &Path, &Path, &Material) -> Result<()>,
+    verify: &impl Fn(&Project, &Plan, &Path) -> Result<()>,
+) -> Result<()> {
+    let from_head = session.from_head;
     ensure!(
         !from_head || plan.publication_blocked,
-        "--from-head доступен только для отдельной локальной сборки macOS или Windows из production-профиля"
+        "--from-head доступен только для локальных сборок из production-профиля"
     );
     if plan.version.is_none() {
         if let Some(build) = &plan.previous_build {
@@ -220,10 +283,20 @@ fn execute(
     if destination.try_exists()? {
         verify(project, &plan, &destination)
             .map_err(|error| release_conflict(project, &plan, &destination, error))?;
-        finalize(project, &plan, &publication, &destination, None, from_head)?;
+        finalize(
+            project,
+            &plan,
+            &session.publication,
+            &destination,
+            None,
+            from_head,
+        )?;
     } else {
         // Private keys are loaded only for a new build; verification/recovery needs public keys only.
-        let material = Material::load(project)?;
+        let material = match &session.material {
+            Some(material) => material,
+            None => session.material.insert(Material::load(project)?),
+        };
         let work = tempfile::Builder::new()
             .prefix(".work-")
             .tempdir_in(&output)?;
@@ -244,14 +317,12 @@ fn execute(
         );
         let staged = work.path().join("release");
         fs::create_dir(&staged)?;
-        let cache = common.join("veruna-pack-cache").join(scope);
         let result = (|| -> Result<()> {
-            builder(&staged_project, &plan, &staged, &cache, &material)?;
-            artifacts::finish(&staged_project, &plan, &staged, &material)?;
+            builder(&staged_project, &plan, &staged, &session.cache, material)?;
+            artifacts::finish(&staged_project, &plan, &staged, material)?;
             verify(&staged_project, &plan, &staged)?;
-            if !plan.local_windows() && crate::native::production::requires_policy(&plan) {
-                crate::native::production::Policy::load(project)?
-                    .audit_mac(project, &plan, &staged)?;
+            if !plan.local_windows() && production::requires_policy(project, &plan) {
+                production::Policy::load(project)?.audit_mac(project, &plan, &staged)?;
             }
             for entry in fs::read_dir(&staged)? {
                 File::open(entry?.path())?.sync_all()?;
@@ -260,7 +331,7 @@ fn execute(
             finalize(
                 project,
                 &plan,
-                &publication,
+                &session.publication,
                 &destination,
                 Some(&staged),
                 from_head,
@@ -448,7 +519,7 @@ mod tests {
         builder: impl Fn(&Project, &Plan, &Path, &Path, &Material) -> Result<()>,
         verify: impl Fn(&Project, &Plan, &Path) -> Result<()>,
     ) -> Result<()> {
-        super::execute(&mut project.clone(), false, false, builder, verify)
+        super::execute(&mut project.clone(), false, false, None, builder, verify)
     }
 
     #[test]
@@ -541,6 +612,7 @@ mod tests {
             &mut project,
             true,
             false,
+            None,
             |snapshot, plan, out, cache, key| {
                 assert_eq!(snapshot.targets(), &config.targets[..1]);
                 assert_eq!(plan.platforms, ["windows-x86_64"]);

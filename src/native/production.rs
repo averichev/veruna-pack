@@ -11,19 +11,24 @@ use std::{
 };
 
 // Never silently drop a request for distribution signing on the selected platform.
-pub(crate) fn requires_policy(plan: &Plan) -> bool {
-    if plan.delivery != Some(Delivery::Production) {
-        return false;
-    }
-    if !plan.publication_blocked || env::var_os("VERUNA_PRODUCTION_CONFIG").is_some() {
-        return true;
-    }
-    if plan.local_windows() {
-        env::var_os("VERUNA_WINDOWS_SIGNER").is_some()
-    } else {
-        env::var_os("VERUNA_MACOS_INSTALLER_IDENTITY").is_some()
-            || env::var_os("VERUNA_MACOS_NOTARY_PROFILE").is_some()
-    }
+pub(crate) fn distribution_requested(project: &Project) -> bool {
+    env::var_os("VERUNA_PRODUCTION_CONFIG").is_some()
+        || project
+            .targets()
+            .iter()
+            .any(|target| match target.os.as_str() {
+                "windows" => env::var_os("VERUNA_WINDOWS_SIGNER").is_some(),
+                "macos" => {
+                    env::var_os("VERUNA_MACOS_INSTALLER_IDENTITY").is_some()
+                        || env::var_os("VERUNA_MACOS_NOTARY_PROFILE").is_some()
+                }
+                _ => false,
+            })
+}
+
+pub(crate) fn requires_policy(project: &Project, plan: &Plan) -> bool {
+    plan.delivery == Some(Delivery::Production)
+        && (!plan.publication_blocked || distribution_requested(project))
 }
 
 #[derive(Deserialize)]
