@@ -1,7 +1,9 @@
 use super::{Bundle, Upload};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+mod catalog;
 mod remote;
+pub(super) use catalog::Catalog;
 pub(super) use remote::inspect;
 use std::{collections::BTreeSet, fs::File, io::Read};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -11,38 +13,11 @@ use ureq::Agent;
 struct Manifest {
     schema_version: u32,
     app: String,
-    latest_by_type: Current,
+    latest_by_type: catalog::Roles,
     releases: Vec<Latest>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Current {
-    Complete(Box<Roles>),
-    Empty(std::collections::BTreeMap<String, Empty>),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Empty {}
-
-// Derived structs reject duplicate keys for the four entries we publish.
-// Other roles and targets may exist independently on Releases.
-#[derive(Deserialize)]
-struct Roles {
-    installer: Targets,
-    archive: Targets,
-}
-
-#[derive(Deserialize)]
-struct Targets {
-    #[serde(rename = "darwin-universal")]
-    mac: Latest,
-    #[serde(rename = "windows-x86_64")]
-    win: Latest,
-}
-
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Latest {
     version: String,
     published_at: String,
@@ -64,34 +39,17 @@ struct Remote {
     filename: Option<String>,
 }
 
-impl Roles {
+impl Latest {
     fn validate_time(&self, receipt: Option<u64>) -> Result<()> {
-        let timestamp = &self.installer.mac.published_at;
-        let date = OffsetDateTime::parse(timestamp, &Rfc3339)
+        let date = OffsetDateTime::parse(&self.published_at, &Rfc3339)
             .map_err(|_| anyhow::anyhow!("Неверная дата публикации Releases"))?;
         ensure!(
             date.unix_timestamp() > 0
                 && date.nanosecond() == 0
-                && receipt.is_none_or(|t| t == date.unix_timestamp() as u64)
-                && [&self.installer.win, &self.archive.mac, &self.archive.win]
-                    .iter()
-                    .all(|entry| entry.published_at == *timestamp),
-            "Время публикации в манифесте не совпадает между целями или с квитанцией"
+                && receipt.is_none_or(|t| t == date.unix_timestamp() as u64),
+            "Неверное время публикации или расхождение с квитанцией"
         );
         Ok(())
-    }
-
-    fn latest(&self, upload: &Upload) -> Result<&Latest> {
-        let targets = match upload.distribution_role.as_str() {
-            "installer" => &self.installer,
-            "archive" => &self.archive,
-            _ => anyhow::bail!("Неизвестная роль"),
-        };
-        match upload.target.as_str() {
-            "darwin-universal" => Ok(&targets.mac),
-            "windows-x86_64" => Ok(&targets.win),
-            _ => anyhow::bail!("Неизвестная цель"),
-        }
     }
 }
 
@@ -159,60 +117,12 @@ pub(super) fn check(
     bundle: &Bundle,
     receipt_time: Option<u64>,
 ) -> Result<()> {
-    let slug = &bundle.slug;
-    let version = &bundle.release.version;
-    let Current::Complete(roles) = manifest(agent, origin, slug)?.latest_by_type else {
-        anyhow::bail!("Выпуск не найден")
-    };
-    roles.validate_time(receipt_time)?;
-    let mut ids = BTreeSet::new();
-    let mut downloads = Vec::new();
-    for a in &bundle.release.artifacts {
-        let latest = roles.latest(a)?;
-        ensure!(
-            latest.version == *version
-                && latest.notes == bundle.release.notes.trim()
-                && latest.artifacts.len()
-                    == if a.distribution_role == "installer" {
-                        1
-                    } else {
-                        2
-                    },
-            "Неверная версия, описание или состав для {}",
-            a.target
-        );
-        let remote = latest
-            .artifacts
-            .iter()
-            .find(|f| f.format == a.file_type)
-            .context("Отсутствует формат файла")?;
-        ensure!(
-            remote.target == a.target
-                && remote.purpose == a.distribution_role
-                && remote.signed_metadata.is_none()
-                && remote.size_bytes == a.size_bytes
-                && remote.sha256 == a.sha256,
-            "Метаданные не совпадают для {}",
-            a.filename
-        );
-        let id = &remote.id;
-        let url = format!("{origin}/{slug}/releases/{version}/artifacts/{id}/download");
-        ensure!(
-            uuid::Uuid::parse_str(id)
-                .is_ok_and(|value| !value.is_nil() && value.to_string() == *id)
-                && ids.insert(id)
-                && remote.download_url == url,
-            "Недопустимый адрес или повтор ID для {}",
-            a.filename
-        );
-        downloads.push((a, url));
-    }
-    // Never follow a server-supplied URL. Each byte must equal the local JWS-verified copy.
-    for (a, url) in downloads {
-        compare(get(agent, &url)?, bundle, a)
-            .with_context(|| format!("Проверка {}", a.filename))?;
-    }
-    Ok(())
+    let catalog = Catalog::read(agent, origin, &bundle.slug, Some(&bundle.release.version))?;
+    ensure!(
+        catalog.is_current(bundle),
+        "Версия не стала текущей для всех выбранных платформ"
+    );
+    catalog.verify(agent, bundle, receipt_time)
 }
 
 #[cfg(test)]
@@ -221,20 +131,16 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn both_roles_and_both_targets_belong_to_one_publication() -> Result<()> {
+    fn timestamp_matches_receipt() -> Result<()> {
         let latest = json!({
             "version":"0.2.1", "notes":"", "published_at":"2026-01-01T00:00:00Z", "artifacts":[]
         });
-        let targets = json!({"darwin-universal":latest, "windows-x86_64":latest});
-        let mut roles: Roles =
-            serde_json::from_value(json!({"installer":targets, "archive":targets}))?;
-        roles.validate_time(Some(1767225600))?;
-        roles.validate_time(None)?;
-        assert!(roles.validate_time(Some(1767225601)).is_err());
-        roles.archive.win.published_at = "2026-01-01T00:00:01Z".into();
-        assert!(roles.validate_time(None).is_err());
-        roles.installer.mac.published_at = "yesterday".into();
-        assert!(roles.validate_time(None).is_err());
+        let mut entry: Latest = serde_json::from_value(latest)?;
+        entry.validate_time(Some(1767225600))?;
+        entry.validate_time(None)?;
+        assert!(entry.validate_time(Some(1767225601)).is_err());
+        entry.published_at = "yesterday".into();
+        assert!(entry.validate_time(None).is_err());
         Ok(())
     }
 
@@ -243,11 +149,11 @@ mod tests {
         let entry = r#"{"version":"0.2.1","notes":"","published_at":"2026-01-01T00:00:00Z","artifacts":[]}"#;
         let targets = format!(r#"{{"darwin-universal":{entry},"windows-x86_64":{entry}}}"#);
         let document = format!(r#"{{"installer":{targets},"archive":{targets}}}"#);
-        assert!(serde_json::from_str::<Roles>(&document).is_ok());
+        assert!(serde_json::from_str::<catalog::Roles>(&document).is_ok());
         for (field, value) in [("installer", targets.as_str()), ("windows-x86_64", entry)] {
             let key = format!(r#""{field}":"#);
             let duplicate = document.replacen(&key, &format!("{key}{value},{key}"), 1);
-            assert!(serde_json::from_str::<Roles>(&duplicate).is_err());
+            assert!(serde_json::from_str::<catalog::Roles>(&duplicate).is_err());
         }
     }
 }

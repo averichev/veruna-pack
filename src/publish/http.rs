@@ -83,20 +83,37 @@ impl std::error::Error for Rejected {}
 
 fn multipart<'a>(bundle: &'a Bundle, json: &'a [u8]) -> Result<Form<'a>> {
     let mut form = Form::new().part("release", Part::bytes(json).mime_str("application/json")?);
-    for a in &bundle.release.artifacts {
-        form = form.file(&a.file, bundle.dir.path().join(&a.filename))?;
+    for part in bundle.release.parts() {
+        form = form.file(part.name, bundle.dir.path().join(part.filename))?;
     }
     Ok(form)
 }
 
 pub(super) fn post(agent: &Agent, origin: &str, bundle: &Bundle) -> Result<Receipt> {
+    post_with_token(agent, origin, bundle, token(false)?)
+}
+
+pub(super) fn token(interactive: bool) -> Result<Zeroizing<String>> {
+    // VarError::NotUnicode includes the raw environment value in its Display.
+    match std::env::var("RELEASES_TOKEN") {
+        Ok(value) => Ok(Zeroizing::new(value)),
+        Err(std::env::VarError::NotPresent) if interactive => {
+            let term = dialoguer::console::Term::stderr();
+            term.write_str("Токен публикации приложения (ввод скрыт) › ")?;
+            Ok(Zeroizing::new(term.read_secure_line()?))
+        }
+        Err(_) => anyhow::bail!("Не задан корректный RELEASES_TOKEN"),
+    }
+}
+
+pub(super) fn post_with_token(
+    agent: &Agent,
+    origin: &str,
+    bundle: &Bundle,
+    token: Zeroizing<String>,
+) -> Result<Receipt> {
     #[cfg(test)]
     ensure!(url::Url::parse(origin)?.host_str() == Some("127.0.0.1"));
-    // VarError::NotUnicode includes the raw environment value in its Display.
-    let token = Zeroizing::new(
-        std::env::var("RELEASES_TOKEN")
-            .map_err(|_| anyhow::anyhow!("Не задан корректный RELEASES_TOKEN"))?,
-    );
     ensure!(
         !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
         "Некорректный RELEASES_TOKEN"
@@ -155,6 +172,8 @@ mod tests {
                     file_type: "exe".into(),
                     file: "win_installer".into(),
                     filename: "app.exe".into(),
+                    signature: None,
+                    standalone_signature: None,
                     size_bytes: 8,
                     sha256: "a".repeat(64),
                 }],

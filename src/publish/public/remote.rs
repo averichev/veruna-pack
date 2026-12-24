@@ -5,14 +5,6 @@ use semver::Version;
 use serde_json::{Value, json};
 use std::io;
 
-#[derive(Deserialize)]
-struct Page {
-    items: Vec<Latest>,
-    limit: usize,
-    offset: usize,
-    total: usize,
-}
-
 fn number(raw: &str) -> Result<Version> {
     let v = crate::config::stable_version(raw)
         .map_err(|_| anyhow::anyhow!("Нестандартная версия native-desktop"))?;
@@ -25,107 +17,7 @@ fn number(raw: &str) -> Result<Version> {
     Ok(v)
 }
 
-fn current(doc: &Manifest) -> Result<Option<Version>> {
-    match &doc.latest_by_type {
-        Current::Empty(roles) => {
-            ensure!(
-                (roles.is_empty()
-                    || (roles.contains_key("installer") && roles.contains_key("archive")))
-                    && doc.releases.is_empty(),
-                "Есть история без однозначной текущей версии"
-            );
-            Ok(None)
-        }
-        Current::Complete(r) => {
-            let versions = [
-                &r.installer.mac,
-                &r.archive.mac,
-                &r.installer.win,
-                &r.archive.win,
-            ]
-            .map(|latest| number(&latest.version))
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-            ensure!(
-                versions.iter().all(|v| v == &versions[0]),
-                "Конфликт версий installer/archive. macOS {}/{}, Windows {}/{}",
-                versions[0],
-                versions[1],
-                versions[2],
-                versions[3]
-            );
-            r.validate_time(None)?;
-            Ok(Some(versions[0].clone()))
-        }
-    }
-}
-
-struct History {
-    current: Option<Latest>,
-    candidate: Option<Latest>,
-}
-
-fn history(
-    agent: &Agent,
-    base: &str,
-    slug: &str,
-    latest: Option<&Version>,
-    candidate: &Version,
-) -> Result<History> {
-    let mut offset = 0;
-    let mut total = None;
-    let mut seen = BTreeSet::new();
-    let mut result = History {
-        current: None,
-        candidate: None,
-    };
-    loop {
-        let url =
-            format!("{base}/api/v1/public/applications/{slug}/releases?limit=20&offset={offset}");
-        let bytes = get(agent, &url)?
-            .with_config()
-            .limit(2 * 1024 * 1024)
-            .read_to_vec()?;
-        let page: Page = serde_json::from_slice(&bytes)
-            .map_err(|_| anyhow::anyhow!("Неверная публичная история Releases"))?;
-        ensure!(
-            page.offset == offset
-                && page.limit == 20
-                && page.total <= 100_000
-                && page.items.len() == (page.total.saturating_sub(offset)).min(20)
-                && total.is_none_or(|t| t == page.total),
-            "Состав истории изменился, повторите проверку"
-        );
-        total = Some(page.total);
-        offset += page.items.len();
-        for entry in page.items {
-            let v = Version::parse(&entry.version).context("Неверная версия в истории")?;
-            ensure!(seen.insert(v.clone()), "Дублирующаяся версия в истории");
-            if !v.pre.is_empty() {
-                continue;
-            }
-            ensure!(
-                latest.is_some_and(|top| !v.cmp_precedence(top).is_gt()),
-                "История не соответствует latest_by_type"
-            );
-            if Some(&v) == latest {
-                result.current = Some(entry);
-            } else if v == *candidate {
-                result.candidate = Some(entry);
-            }
-        }
-        if offset == page.total {
-            break;
-        }
-    }
-    ensure!(
-        latest.is_some() == result.current.is_some(),
-        "Отсутствует актуальная версия в истории"
-    );
-    Ok(result)
-}
-
-fn checked_url(file: &Remote, base: &str, slug: &str, version: &str) -> Result<String> {
+pub(super) fn checked_url(file: &Remote, base: &str, slug: &str, version: &str) -> Result<String> {
     ensure!(
         uuid::Uuid::parse_str(&file.id).is_ok_and(|v| !v.is_nil() && v.to_string() == file.id),
         "Недопустимый UUID"
@@ -148,13 +40,32 @@ fn verify_entry(
     project: &Project,
     bundle: &Bundle,
     entry: &Latest,
-    roles: Option<&Roles>,
 ) -> Result<Value> {
     let mut plan = bundle.plan.clone();
     plan.version = Some(number(&entry.version)?);
     let same = entry.version == bundle.release.version;
+    let mut selected = project.clone();
+    if entry.artifacts.len() == 3 {
+        let target = &entry.artifacts[0].target;
+        selected.platform = Some(
+            project
+                .config
+                .targets
+                .iter()
+                .find(|t| format!("{}-{}", t.protocol_os(), t.arch) == *target)
+                .context("Неизвестная платформа в истории")?
+                .clone(),
+        );
+    } else {
+        selected.platform = None;
+    }
+    let project = &selected;
+    entry.validate_time(None)?;
     ensure!(
-        entry.artifacts.len() == 6 && (!same || entry.notes == bundle.release.notes.trim()),
+        entry.artifacts.len() == 3 * project.targets().len()
+            && (!same
+                || (entry.notes == bundle.release.notes.trim()
+                    && entry.artifacts.len() == bundle.release.artifacts.len())),
         "Конфликт версии, состава или notes в истории"
     );
     let mut ids = BTreeSet::new();
@@ -191,19 +102,6 @@ fn verify_entry(
             "Неверные метаданные файла {}",
             upload.filename
         );
-        if let Some(roles) = roles {
-            let latest = roles.latest(&upload)?;
-            let mut reference = f.clone();
-            reference.filename = None;
-            ensure!(
-                latest.notes == entry.notes
-                    && latest.published_at == entry.published_at
-                    && latest.artifacts.len() == if f.purpose == "installer" { 1 } else { 2 }
-                    && latest.artifacts.contains(&reference),
-                "История и latest_by_type не совпадают для {}",
-                upload.filename
-            );
-        }
         if same {
             let local = bundle
                 .release
@@ -261,35 +159,35 @@ pub(in crate::publish) fn inspect(
     receipt: Option<u64>,
 ) -> Result<Value> {
     let origin = bundle.origin.as_deref().context("Нет адреса Releases")?;
-    let doc = manifest(agent, origin, &bundle.slug)?;
-    let latest = current(&doc)?;
     let version = number(&bundle.release.version)?;
-    let records = history(agent, origin, &bundle.slug, latest.as_ref(), &version)?;
-    let mut remote = None;
+    let records = Catalog::read(agent, origin, &bundle.slug, Some(&bundle.release.version))?;
+    let mut current = Vec::new();
+    for v in records.latest.values().collect::<BTreeSet<_>>() {
+        let entry = &records.entries[&v.to_string()];
+        current.push(verify_entry(agent, project, bundle, entry)?);
+    }
+    let remote = match current.len() {
+        0 => Value::Null,
+        1 => current.pop().unwrap(),
+        _ => Value::Array(current),
+    };
     let mut historical = None;
-    let state =
-        if let (Current::Complete(roles), Some(entry)) = (&doc.latest_by_type, &records.current) {
-            let same = entry.version == bundle.release.version;
-            if same {
-                roles.validate_time(receipt)?;
-            }
-            remote = Some(verify_entry(agent, project, bundle, entry, Some(roles))?);
-            if same {
-                "published"
-            } else if let Some(older) = records.candidate {
-                historical = Some(verify_entry(agent, project, bundle, &older, None)?);
-                "historical"
-            } else {
-                ensure!(
-                    version > number(&entry.version)?,
-                    "Понижение версии запрещено. На сервере {}",
-                    entry.version
-                );
-                "upgrade"
-            }
+    let state = if let Some(entry) = records.entries.get(&bundle.release.version) {
+        entry.validate_time(receipt)?;
+        if records.is_current(bundle) {
+            "published"
         } else {
+            historical = Some(verify_entry(agent, project, bundle, entry)?);
+            "historical"
+        }
+    } else {
+        records.allow(bundle)?;
+        if records.latest.is_empty() {
             "first"
-        };
+        } else {
+            "upgrade"
+        }
+    };
     Ok(
         json!({"state":state,"origin":origin,"slug":bundle.slug,"version":version,"digest":bundle.digest,
         "source_commit":bundle.plan.source_commit,"current":remote,"historical":historical,"public_verified":state=="published"}),
@@ -301,22 +199,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_consistent_empty_manifest_is_a_first_release() -> Result<()> {
-        let mut data = json!({"app":"sample","schema_version":2,"latest_by_type":{"installer":{},"archive":{}},"releases":[]});
-        let read = |doc: &Value| -> Result<_> { current(&serde_json::from_value(doc.clone())?) };
-        assert_eq!(read(&data)?, None);
-        let item = json!({"version":"0.2.9","published_at":"2026-01-15T00:00:00Z","artifacts":[],"notes":""});
-        data["releases"] = json!([item]);
-        assert!(read(&data).is_err());
-        for role in ["installer", "archive"] {
-            for target in ["windows-x86_64", "darwin-universal"] {
-                data["latest_by_type"][role][target] = item.clone();
-            }
-        }
-        assert!(number("0.2.10")? > read(&data)?.unwrap());
-        for v in ["0.2.10", "0.2.9-beta", "0.2.09", "0.2.65536"] {
-            data["latest_by_type"]["archive"]["windows-x86_64"]["version"] = json!(v);
-            assert!(read(&data).is_err());
+    fn versions_are_canonical_and_fit_native_packages() -> Result<()> {
+        assert!(number("0.2.10")? > number("0.2.9")?);
+        for v in ["0.2.9-beta", "0.2.09", "0.2.65536"] {
+            assert!(number(v).is_err());
         }
         Ok(())
     }

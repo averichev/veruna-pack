@@ -72,6 +72,8 @@ impl Target {
 pub struct Config {
     pub slug: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_group: Option<String>,
     pub profile: Profile,
     #[serde(default = "dot")]
@@ -344,6 +346,10 @@ impl Config {
         }
         match self.profile {
             Profile::NativeDesktop => {
+                ensure!(
+                    self.manifest_url.is_none(),
+                    "Для native-desktop адрес задаётся в release/updates.toml"
+                );
                 ensure!(
                     self.frontend.is_none()
                         && self.tauri.is_none()

@@ -1,9 +1,13 @@
-//! Map only a fully verified, private native release to the Releases API.
+//! Only send files from the verified private copy.
+mod endpoint;
 mod http;
+mod local;
+mod mapping;
 mod production;
 mod public;
 #[cfg(test)]
 mod tests;
+mod wizard;
 
 use crate::{
     artifacts::{self, Artifact},
@@ -12,66 +16,12 @@ use crate::{
     plan, staging,
 };
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+
 use serde_json::json;
 use std::{collections::BTreeSet, env, fs, path::Path};
 
-#[derive(Serialize)]
-struct Release {
-    version: String,
-    notes: String,
-    artifacts: Vec<Upload>,
-}
-
-#[derive(Serialize)]
-struct Upload {
-    target: String,
-    distribution_role: String,
-    file_type: String,
-    file: String,
-    size_bytes: u64,
-    sha256: String,
-    #[serde(skip)]
-    filename: String,
-}
-
-impl TryFrom<Artifact> for Upload {
-    type Error = anyhow::Error;
-    fn try_from(a: Artifact) -> Result<Self> {
-        let [target] = a.update_targets.as_slice() else {
-            anyhow::bail!("Ожидается одна цель")
-        };
-        let [role] = a.roles.as_slice() else {
-            anyhow::bail!("Ожидается одна роль")
-        };
-        let (prefix, installer) = match (a.os.as_str(), a.protocol_os.as_str(), a.arch.as_str()) {
-            ("macos", "darwin", "universal") => ("mac", "pkg"),
-            ("windows", "windows", "x86_64") => ("win", "exe"),
-            _ => anyhow::bail!("Неверная платформа native-desktop"),
-        };
-        ensure!(
-            *target == format!("{}-{}", a.protocol_os, a.arch) && a.signature.is_none(),
-            "Неверные метаданные {}",
-            a.name
-        );
-        let extension = a.name.rsplit_once('.').context("Нет расширения")?.1;
-        let kind = match (role.as_str(), extension) {
-            ("installer", ext) if ext == installer => "installer",
-            ("archive", "nupkg") if a.name.ends_with("-full.nupkg") => "package",
-            ("archive", "json") if a.name.ends_with("-update.json") => "update",
-            _ => anyhow::bail!("Недопустимая роль или формат {}", a.name),
-        };
-        Ok(Self {
-            target: target.clone(),
-            distribution_role: role.clone(),
-            file_type: extension.to_owned(),
-            file: format!("{prefix}_{kind}"),
-            size_bytes: a.size_bytes,
-            sha256: a.sha256,
-            filename: a.spec.name,
-        })
-    }
-}
+use endpoint::Endpoint;
+use mapping::{Release, Upload};
 
 struct Bundle {
     plan: plan::Plan,
@@ -86,15 +36,20 @@ impl Bundle {
     fn verify(project: &Project, directory: &Path) -> Result<Self> {
         ensure!(
             project.config.profile == Profile::NativeDesktop && project.targets().len() == 2,
-            "Для publish нужен полный native-desktop двух ОС (--platform all)"
+            "Для этого режима нужен полный native-desktop двух ОС (--platform all)"
         );
+        Self::prepare(project, directory, None)
+    }
+
+    fn prepare(project: &Project, directory: &Path, endpoint: Option<&Endpoint>) -> Result<Self> {
         let plan = plan::calculate(project)?;
-        ensure!(
-            !plan.publication_blocked
-                && (plan.test_only != (plan.delivery == Some(Delivery::Production)))
-                && plan.files.len() == 9,
-            "Нет полного плана для текущего коммита"
-        );
+        ensure!(plan.version.is_some(), "Нет плана для текущего коммита");
+        if project.config.profile == Profile::NativeDesktop {
+            ensure!(
+                project.targets().len() == 2 || plan.publication_blocked,
+                "Для стенда нужен полный выпуск native-desktop"
+            );
+        }
         ensure!(
             directory.symlink_metadata()?.is_dir(),
             "Нужен каталог выпуска без symlink"
@@ -121,26 +76,24 @@ impl Bundle {
         }
         let (manifest, _) = artifacts::read_manifest(&dir.path().join("release.json"))?;
         ensure!(
-            !manifest.publication_blocked,
-            "Отдельную сборку публиковать нельзя. Нужен полный выпуск для двух ОС."
+            !manifest.publication_blocked || plan.publication_blocked,
+            "Отдельную сборку можно отправить только через мастер publish"
         );
         artifacts::verify(project, &plan, dir.path())?;
         let digest = artifacts::digest(&dir.path().join("SHA256SUMS"))?.1;
         // verify already compared every Spec (including names and roles) to the plan.
-        let artifacts = manifest
-            .artifacts
-            .into_iter()
-            .map(Upload::try_from)
-            .collect::<Result<Vec<_>>>()?;
-        ensure!(
-            artifacts
-                .iter()
-                .map(|a| &a.file)
-                .collect::<BTreeSet<_>>()
-                .len()
-                == 6,
-            "Нужны шесть разных частей для двух ОС"
-        );
+        let artifacts = mapping::uploads(&manifest.profile, manifest.artifacts)?;
+        if manifest.profile == Profile::NativeDesktop {
+            ensure!(
+                artifacts
+                    .iter()
+                    .map(|a| &a.file)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    == 3 * project.targets().len(),
+                "Нужны три разных файла для каждой ОС"
+            );
+        }
         let release = Release {
             version: manifest.version,
             notes: fs::read_to_string(dir.path().join("CHANGELOG.md"))?,
@@ -148,8 +101,10 @@ impl Bundle {
         };
         Ok(Self {
             dir,
-            slug: manifest.application,
-            origin: plan.origin.clone(),
+            slug: endpoint.map_or(manifest.application, |e| e.slug.clone()),
+            origin: endpoint
+                .map(|e| e.origin.clone())
+                .or_else(|| plan.origin.clone()),
             plan,
             digest,
             release,
@@ -182,13 +137,30 @@ impl Bundle {
                     .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')),
             "CHANGELOG.md не соответствует ограничениям Releases"
         );
+        endpoint::validate_slug(&self.slug)?;
+        plan::check_notes(&self.release.notes)?;
         ensure!(
-            self.slug.len() <= 64
-                && !self.slug.contains('_')
-                && !self.slug.starts_with('-')
-                && !self.slug.ends_with('-'),
-            "Недопустимый slug Releases"
+            (1..=64).contains(&self.release.artifacts.len())
+                && serde_json::to_vec(&self.release)?.len() <= 256 * 1024,
+            "Превышены ограничения Релизов на число артефактов или размер JSON"
         );
+        let mut keys = BTreeSet::new();
+        for a in &self.release.artifacts {
+            ensure!(
+                a.filename.len() <= 255
+                    && (1..=32).contains(&a.file_type.len())
+                    && a.file_type.as_bytes()[0].is_ascii_alphanumeric(),
+                "Недопустимое имя или формат {}",
+                a.filename
+            );
+            ensure!(
+                keys.insert((&a.target, &a.distribution_role, &a.file_type)),
+                "В Релизах нельзя повторять сочетание {} / {} / {}. Проверьте bundle.artifacts",
+                a.target,
+                a.distribution_role,
+                a.file_type
+            );
+        }
         Ok(())
     }
 
@@ -221,12 +193,6 @@ impl Bundle {
             }
         });
         if json {
-            let parts: Vec<_> = self
-                .release
-                .artifacts
-                .iter()
-                .map(|a| json!({"name":a.file, "filename":a.filename}))
-                .collect();
             println!(
                 "{}",
                 json!({
@@ -235,7 +201,7 @@ impl Bundle {
                     "source_commit":self.plan.source_commit, "config_sha256":project.fingerprint,
                     "product_id":project.identifier(), "digest":self.digest, "notes":self.release.notes,
                     "signatures":{"jws":true, "kid":kid, "macos_distribution":mac, "windows_authenticode":windows},
-                    "can_publish":reason.is_none(), "reason":reason, "release":self.release, "parts":parts,
+                    "can_publish":reason.is_none(), "reason":reason, "release":self.release, "parts":self.release.parts(),
                 })
             );
         } else {
@@ -287,6 +253,7 @@ impl Bundle {
 }
 
 pub enum Mode {
+    Wizard,
     Preview,
     Staging,
     CheckOnly,
@@ -294,7 +261,34 @@ pub enum Mode {
     Production { version: String, digest: String },
 }
 
-pub fn run(project: &Project, directory: &Path, mode: Mode, json: bool) -> Result<()> {
+pub fn run(
+    project: &Project,
+    directory: Option<&Path>,
+    mode: Mode,
+    json: bool,
+    manifest_url: Option<&str>,
+) -> Result<()> {
+    let endpoint = Endpoint::resolve(project, manifest_url)?;
+    if directory.is_none() || matches!(mode, Mode::Wizard) {
+        return wizard::run(project, directory, mode, json, endpoint);
+    }
+    let directory = directory.unwrap();
+    let mut selected = project.clone();
+    if selected.platform.is_none() {
+        selected.select_release_directory(directory)?;
+    }
+    if project.config.profile != Profile::NativeDesktop
+        || (selected.platform.is_some()
+            && project.config.native.as_ref().and_then(|n| n.delivery)
+                == Some(Delivery::Production))
+    {
+        ensure!(
+            !matches!(mode, Mode::Production { .. } | Mode::Staging),
+            "Отдельную сборку, standalone или Tauri отправляйте через мастер publish"
+        );
+        let bundle = Bundle::prepare(&selected, directory, endpoint.as_ref())?;
+        return wizard::check(&selected, &bundle, mode, json);
+    }
     let bundle = Bundle::verify(project, directory)?;
     if bundle.origin.is_some() {
         eprintln!("{}", bundle.plan.warning());

@@ -41,7 +41,7 @@ def cargo_binary(repo, *args):
 
 
 @contextlib.contextmanager
-def releases(binary, root, port, origin):
+def releases(binary, root, port, origin, standalone=None):
     if not port:
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
@@ -84,6 +84,8 @@ def releases(binary, root, port, origin):
         path = 'admin/applications/' + app['id']
         app = admin(path, dict(visibility='public'), 'PATCH')
         assert app['status'] == 'active' and app['visibility'] == 'public'
+        if standalone:
+            admin(path + '/integrations/standalone', standalone, 'PUT')
         key = admin(path + '/publication-tokens', dict(name='Fyva isolated run'))
         print(f'Releases {base}, fyva active/public, public_base_url={origin}', flush=True)
         try:

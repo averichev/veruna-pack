@@ -304,7 +304,7 @@ def smoke(run, backend, token, history, A, B):
         if error:
             assert error in logs, logs
         elif not guarded:
-            assert len(proxy.gets) == 7 and '"public_verified":true' in logs, logs
+            assert len(proxy.gets) == 8 and '"public_verified":true' in logs, logs
         if guarded:
             if skip:
                 assert '"state":"published"' in logs

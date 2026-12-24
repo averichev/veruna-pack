@@ -27,10 +27,9 @@ pub fn read_origin(bytes: &[u8], mode: Delivery) -> Result<String> {
     }
 }
 
-fn normalize(raw: &str) -> Result<String> {
+pub(crate) fn https_origin(raw: &str) -> Result<String> {
     let invalid = "Ожидается HTTPS origin без учётных данных, пути, query и fragment";
     let url = Url::parse(raw).map_err(|_| anyhow::anyhow!(invalid))?;
-    let host = url.host_str().context(invalid)?;
     let authority = raw
         .strip_suffix('/')
         .unwrap_or(raw)
@@ -39,6 +38,7 @@ fn normalize(raw: &str) -> Result<String> {
         .1;
     ensure!(
         url.scheme() == "https"
+            && url.host_str().is_some()
             && !authority.is_empty()
             && !authority.ends_with(':')
             && !authority.contains(['/', '@', '\\', '%'])
@@ -51,6 +51,13 @@ fn normalize(raw: &str) -> Result<String> {
             && url.port() != Some(0),
         "{invalid}"
     );
+    Ok(url.origin().ascii_serialization())
+}
+
+fn normalize(raw: &str) -> Result<String> {
+    let origin = https_origin(raw)?;
+    let url = Url::parse(&origin)?;
+    let host = url.host_str().context("Нет адреса стенда")?;
     ensure!(
         !matches!(
             host.trim_end_matches('.'),
@@ -58,7 +65,7 @@ fn normalize(raw: &str) -> Result<String> {
         ),
         "Демонстрационный и публичный адреса запрещены для стенда"
     );
-    Ok(url.origin().ascii_serialization())
+    Ok(origin)
 }
 
 pub fn authorize(built: Option<&str>, trusted: Option<&str>) -> Result<()> {

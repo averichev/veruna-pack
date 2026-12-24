@@ -326,9 +326,9 @@ impl Plan {
 
     pub fn warning(&self) -> &'static str {
         if self.local_windows() {
-            "Production для Windows. Отдельная сборка без тега. Публикация запрещена."
+            "Production для Windows. Отдельная сборка без тега. Отправка только через мастер publish."
         } else if self.publication_blocked {
-            "Production для macOS. Отдельная сборка без тега. Публикация запрещена."
+            "Production для macOS. Отдельная сборка без тега. Отправка только через мастер publish."
         } else if self.delivery == Some(crate::native::Delivery::Production) {
             "Production. Отправка требует явного подтверждения версии и SHA-256."
         } else if self.delivery.is_some() {

@@ -21,15 +21,14 @@ pub struct Selection {
 }
 
 impl Selection {
-    pub fn for_cli(json: bool) -> Self {
+    pub fn interactive() -> bool {
         let ci = std::env::var("CI")
             .is_ok_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
-        if !json
-            && !ci
-            && io::stdin().is_terminal()
-            && io::stdout().is_terminal()
-            && io::stderr().is_terminal()
-        {
+        !ci && io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal()
+    }
+
+    pub fn for_cli(json: bool) -> Self {
+        if !json && Self::interactive() {
             Self::with_prompt(prompt)
         } else {
             Self::default()
@@ -57,7 +56,7 @@ impl Selection {
                 labels.join("\n  ")
             );
         };
-        select("Какое приложение собрать?", labels, 0)
+        select("Выберите приложение", labels, 0)
     }
 
     pub fn platform<'a>(&self, targets: &'a [Target]) -> Result<Option<&'a Target>> {
@@ -142,7 +141,7 @@ impl Selection {
     }
 }
 
-fn prompt(title: &str, labels: &[String], default: usize) -> Result<usize> {
+pub fn prompt(title: &str, labels: &[String], default: usize) -> Result<usize> {
     eprintln!("↑/↓ или Tab/Shift+Tab — перемещение, Enter — выбор, Esc — отмена");
     let theme = ColorfulTheme {
         active_item_prefix: style("●".to_owned()).for_stderr().green(),

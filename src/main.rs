@@ -52,17 +52,24 @@ enum Action {
     },
     /// Verify an existing release using the application's pinned public key.
     Verify { directory: PathBuf },
-    /// Предпросмотр native-desktop. Отправка только с --staging или --production.
+    /// Мастер публикации в Релизы. С каталогом по умолчанию только локальная проверка.
     Publish {
-        directory: PathBuf,
-        /// Проверить комплект без сети (по умолчанию).
+        /// Без каталога найти сборки в releases/ выбранного приложения.
+        directory: Option<PathBuf>,
+        /// Открыть мастер для конкретного комплекта. Требуется терминал.
+        #[arg(long, group = "publish_mode", conflicts_with = "json")]
+        wizard: bool,
+        /// Адрес https://сервер/приложение/manifest.json для standalone или Tauri.
+        #[arg(long, value_name = "URL")]
+        manifest_url: Option<String>,
+        /// Проверить комплект или показать список локальных сборок без сети.
         #[arg(long, group = "publish_mode")]
         dry_run: bool,
         /// Отправить один выпуск на изолированный стенд и проверить чтение.
-        #[arg(long, group = "publish_mode")]
+        #[arg(long, group = "publish_mode", requires = "directory")]
         staging: bool,
         /// Опубликовать только одобренные версию и SHA-256 файла SHA256SUMS.
-        #[arg(long, group="publish_mode", requires_all=["confirm_version","confirm_sha256"])]
+        #[arg(long, group="publish_mode", requires_all=["directory","confirm_version","confirm_sha256"])]
         production: bool,
         #[arg(long, requires = "production")]
         confirm_version: Option<String>,
@@ -72,7 +79,7 @@ enum Action {
         #[arg(long, group = "publish_mode")]
         check_remote: bool,
         /// Повторить только публичные GET без токена и POST.
-        #[arg(long, group = "publish_mode")]
+        #[arg(long, group = "publish_mode", requires = "directory")]
         check_only: bool,
         #[arg(long)]
         json: bool,
@@ -81,19 +88,30 @@ enum Action {
 
 fn run() -> Result<()> {
     let args = Cli::parse();
-    let selection = selection::Selection::for_cli(matches!(
-        args.command,
-        Action::Plan { json: true } | Action::Publish { .. }
-    ));
+    let selection = selection::Selection::for_cli(match &args.command {
+        Action::Publish {
+            wizard,
+            directory,
+            json,
+            ..
+        } => *json || (!wizard && directory.is_some()),
+        Action::Plan { json } => *json,
+        _ => false,
+    });
     let mut project = match (args.config, &args.command) {
         (Some(path), _) => config::Project::load(&path, selection)?,
-        (None, Action::Verify { directory } | Action::Publish { directory, .. }) => {
-            config::Project::discover_profile(
-                &std::env::current_dir()?,
-                selection,
-                Some(directory),
-            )?
-        }
+        (
+            None,
+            Action::Verify { directory }
+            | Action::Publish {
+                directory: Some(directory),
+                ..
+            },
+        ) => config::Project::discover_profile(
+            &std::env::current_dir()?,
+            selection,
+            Some(directory),
+        )?,
         (None, _) => config::Project::discover(&std::env::current_dir()?, selection)?,
     };
     if let Some(os) = &args.platform {
@@ -119,6 +137,9 @@ fn run() -> Result<()> {
         )?,
         Action::Publish {
             directory,
+            wizard,
+            manifest_url,
+            dry_run,
             staging,
             production,
             confirm_version,
@@ -126,7 +147,6 @@ fn run() -> Result<()> {
             check_remote,
             check_only,
             json,
-            ..
         } => {
             let mode = if production {
                 publish::Mode::Production {
@@ -139,10 +159,18 @@ fn run() -> Result<()> {
                 publish::Mode::Remote
             } else if check_only {
                 publish::Mode::CheckOnly
+            } else if wizard || (directory.is_none() && !dry_run && !json) {
+                publish::Mode::Wizard
             } else {
                 publish::Mode::Preview
             };
-            publish::run(&project, &directory, mode, json)?;
+            publish::run(
+                &project,
+                directory.as_deref(),
+                mode,
+                json,
+                manifest_url.as_deref(),
+            )?;
         }
         Action::Verify { directory } => {
             if args.platform.is_none() {

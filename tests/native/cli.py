@@ -426,13 +426,28 @@ for platform, single in [("windows", win), ("macos", mac)]:
     vp("verify", component)
     vp("build", "--platform", platform)
     assert prod == plan() and prod["tag"] not in git("tag").splitlines()
-    vp("publish", component, "--dry-run", failure="Отдельную сборку")
+    preview = json.loads(vp("publish", component, "--dry-run", "--json"))
+    assert preview["requires_wizard"] and preview["can_publish"]
+    assert preview["version"] == single["version"] and preview["platforms"] == single["platforms"]
+    assert len(preview["parts"]) == len(preview["release"]["artifacts"]) == 3
+    assert {a["distribution_role"] for a in preview["release"]["artifacts"]} == {"archive", "installer"}
+    assert {part["filename"] for part in preview["parts"]} == {a["name"] for a in meta["artifacts"]}
+    vp("publish", component, "--wizard", failure="требует терминал")
+    vp("publish", component, "--manifest-url", "https://other.invalid/fyva/manifest.json",
+       failure="закреплён")
     vp("publish", component, "--production", "--confirm-version", prod["version"], "--confirm-sha256",
        digest((component / "SHA256SUMS").read_bytes()), failure="Отдельную сборку")
     meta["publication_blocked"] = False
     (component / "release.json").write_text(json.dumps(meta))
     vp("verify", component, failure="publication_blocked")
     (component / "release.json").write_bytes(metadata)
+
+inventory = json.loads(vp("publish", "--dry-run", "--json"))
+assert inventory["manifest_url"] == prod["origin"] + "/fyva/manifest.json"
+assert {c["directory"] for c in inventory["local"] if not c["reason"]} == {mac["release_dir"], win["release_dir"]}
+assert len([c for c in json.loads(vp("publish", "--platform", "windows", "--json"))["local"]
+            if not c["reason"]]) == 1
+vp("publish", failure="требует терминал")
 
 # Another fix advances each local version even though the full release is still pending.
 git("commit", "--allow-empty", "-qm", "fix: incremental build")

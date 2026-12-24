@@ -33,7 +33,21 @@ fn publish_is_opt_in_and_modes_are_exclusive() {
             ..
         }
     ));
+    for args in [
+        vec!["vp", "publish"],
+        vec!["vp", "publish", "--check-remote", "--json"],
+        vec!["vp", "publish", "directory", "--wizard"],
+    ] {
+        assert!(crate::Cli::try_parse_from(args).is_ok());
+    }
+    for flag in ["--staging", "--production", "--check-only"] {
+        assert!(crate::Cli::try_parse_from(["vp", "publish", flag]).is_err());
+    }
     for (a, b) in [
+        ("--wizard", "--json"),
+        ("--wizard", "--dry-run"),
+        ("--wizard", "--staging"),
+        ("--wizard", "--check-remote"),
         ("--staging", "--dry-run"),
         ("--staging", "--check-only"),
         ("--dry-run", "--check-only"),
@@ -217,4 +231,202 @@ fn loopback() -> Result<()> {
         true,
         &http::agent(tls),
     )
+}
+
+#[test]
+fn public_destination_uses_the_app_identity_and_never_redirects_native() -> Result<()> {
+    let f = Fixture::seeded(false);
+    let mut p = f.project();
+    let url = "https://example.test/public-name/manifest.json";
+    assert!(Endpoint::resolve(&p, None)?.is_none());
+    p.identity["updates"]["manifest_url"] = json!(url);
+    assert_eq!(Endpoint::resolve(&p, None)?.unwrap().slug, "public-name");
+    for invalid in [
+        "https://example.test/other/manifest.json",
+        "https://example.test/public-name/manifest.json?token=secret",
+        "https://user:pw@example.test/public-name/manifest.json",
+        "https://example.test/x/../public-name/manifest.json",
+        "http://example.test/public-name/manifest.json",
+        "https://example.test/api/manifest.json",
+        "https://example.test/invalid_slug/manifest.json",
+    ] {
+        assert!(Endpoint::resolve(&p, Some(invalid)).is_err());
+    }
+    p.config.profile = Profile::Tauri;
+    p.identity = json!({"plugins":{"updater":{"endpoints":[
+        "https://example.test/api/v1/updates/tauri/public-name/{{target}}/{{arch}}/{{current_version}}"
+    ]}}});
+    assert_eq!(Endpoint::resolve(&p, None)?.unwrap().manifest(), url);
+    p.identity["plugins"]["releases"] =
+        json!({"manifestUrl": "https://other.test/public-name/manifest.json"});
+    assert!(Endpoint::resolve(&p, None).is_err());
+    let p = project().discover()?;
+    assert!(Endpoint::resolve(&p, Some(url)).is_err());
+    Ok(())
+}
+
+#[test]
+fn multipart_contract_for_tauri_and_standalone() -> Result<()> {
+    let f = Fixture::seeded(false);
+    let mut project = f.project();
+    let plan = plan::calculate(&project)?;
+    let release = |p: &Project| -> Result<_> {
+        let local = artifacts::specs(p, &plan)
+            .into_iter()
+            .map(|spec| Artifact {
+                spec,
+                size_bytes: 42,
+                sha256: "1".repeat(64),
+            })
+            .collect();
+        Ok(Release {
+            version: "0.3.0".into(),
+            notes: "notes".into(),
+            artifacts: mapping::uploads(&p.config.profile, local)?,
+        })
+    };
+    let standalone = release(&project)?;
+    assert_eq!(standalone.artifacts.len(), 3);
+    assert_eq!(standalone.parts().len(), 6);
+    for (a, (target, format)) in standalone.artifacts.iter().zip([
+        ("linux-x86_64", "bin"),
+        ("windows-x86_64", "exe"),
+        ("darwin-aarch64", "tool"),
+    ]) {
+        assert_eq!(a.target, target);
+        assert_eq!(a.file_type, format);
+        assert_eq!(a.distribution_role, "executable");
+        assert!(a.standalone_signature.is_some() && a.signature.is_none());
+        assert!(
+            !serde_json::to_value(a)?
+                .as_object()
+                .unwrap()
+                .contains_key("signature")
+        );
+    }
+    project.config.profile = Profile::Tauri;
+    project.config.targets[2].arch = "universal".into();
+    let tauri = release(&project)?;
+    assert_eq!(tauri.artifacts.len(), 6);
+    assert_eq!(tauri.parts().len(), 8);
+    assert!(
+        !tauri
+            .parts()
+            .iter()
+            .any(|p| p.filename.ends_with(".deb.sig"))
+    );
+    for (a, kind) in tauri
+        .artifacts
+        .iter()
+        .zip(["deb", "appimage", "exe", "exe", "dmg", "tar.gz"])
+    {
+        assert_eq!(a.file_type, kind);
+        assert_eq!(a.signature.is_some(), a.distribution_role == "updater");
+        assert!(a.standalone_signature.is_none());
+    }
+    assert_eq!(tauri.artifacts[2].file, tauri.artifacts[3].file);
+    assert_eq!(tauri.artifacts[5].target, "darwin-universal");
+    Ok(())
+}
+
+// Use real JWS/minisign signatures with small deterministic files. Format inspection
+// of the OS installers is exercised separately by the build and native CLI tests.
+fn signed_fixture(tauri: bool) -> Result<Bundle> {
+    use crate::{
+        signing::Material,
+        test_support::{fake_build, verify_transaction},
+    };
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let f = Fixture::seeded(false);
+    let mut p = f.project();
+    let dir = tempfile::tempdir()?;
+    let material = if tauri {
+        p.config.profile = Profile::Tauri;
+        p.config.targets[2].arch = "universal".into();
+        Material::Tauri {
+            encoded: Default::default(),
+            password: Default::default(),
+        }
+    } else {
+        Material::load(&p)?
+    };
+    let plan = plan::calculate(&p)?;
+    fake_build(&p, &plan, dir.path(), dir.path(), &material)?;
+    if tauri {
+        let pair = minisign::KeyPair::generate_unencrypted_keypair()?;
+        p.identity = json!({"identifier":"test.desktop","plugins":{"updater":{
+            "pubkey":STANDARD.encode(pair.pk.to_box()?.to_string())}}});
+        for spec in artifacts::specs(&p, &plan) {
+            if let Some(sig) = spec.signature {
+                let file = fs::File::open(dir.path().join(spec.name))?;
+                let signed = minisign::sign(Some(&pair.pk), &pair.sk, file, Some("test"), None)?;
+                fs::write(dir.path().join(sig), STANDARD.encode(signed.into_string()))?;
+            }
+        }
+    }
+    artifacts::finish(&p, &plan, dir.path(), &material)?;
+    verify_transaction(&p, &plan, dir.path())?;
+    let (saved, _) = artifacts::read_manifest(&dir.path().join("release.json"))?;
+    let release = Release {
+        version: saved.version,
+        notes: plan.changelog.clone(),
+        artifacts: mapping::uploads(&p.config.profile, saved.artifacts)?,
+    };
+    Ok(Bundle {
+        plan,
+        dir,
+        release,
+        slug: "fyva".into(),
+        origin: None,
+        digest: String::new(),
+    })
+}
+
+#[test]
+#[ignore = "scripts/check-publish.py with isolated Releases"]
+fn profile_loopback() -> Result<()> {
+    let mut native = None;
+    let mut bundle = match env::var("TEST_PROFILE")?.as_str() {
+        "standalone" => signed_fixture(false)?,
+        "tauri" => signed_fixture(true)?,
+        "native" => {
+            let path = std::path::PathBuf::from(env::var("TEST_RELEASE_DIR")?);
+            let mut project = Project::discover(&env::current_dir()?, Selection::default())?;
+            project.select_release_directory(&path)?;
+            let bundle = Bundle::prepare(&project, &path, None)?;
+            ensure!(bundle.plan.publication_blocked && bundle.slug == "fyva");
+            native = Some(project);
+            bundle
+        }
+        _ => anyhow::bail!("Unknown test profile"),
+    };
+    bundle.validate_release()?;
+    let origin = format!(
+        "http://127.0.0.1:{}",
+        env::var("TEST_PORT")?.parse::<u16>()?
+    );
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let catalog = public::Catalog::read(&agent, &origin, &bundle.slug, None)?;
+    catalog.allow(&bundle)?;
+    bundle.origin = Some(origin.clone());
+    let receipt = http::post(&agent, &origin, &bundle)?;
+    ensure!(receipt.http_status == 201);
+    public::check(&agent, &origin, &bundle, Some(receipt.published_at))?;
+    let after = public::Catalog::read(&agent, &origin, &bundle.slug, None)?;
+    ensure!(after.allow(&bundle).is_err() && after.is_current(&bundle));
+    if let Some(project) = native {
+        let report = public::inspect(&agent, &project, &bundle, Some(receipt.published_at))?;
+        ensure!(report["state"] == "published");
+    }
+    println!(
+        "{} {}",
+        bundle.release.version,
+        serde_json::to_string(&after)?
+    );
+    Ok(())
 }
