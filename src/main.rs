@@ -40,10 +40,10 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Собрать и проверить выпуск. В локальном режиме native-desktop «Все платформы» собирает macOS и Windows без тега.
+    /// Собрать и проверить выпуск. Локальные сборки macOS и Windows используют последний коммит без незакоммиченных изменений.
     Build {
-        /// Собрать локальные комплекты из HEAD, оставив незакоммиченные правки за пределами сборки.
-        #[arg(long)]
+        // Keep 0.8.1 and 0.8.2 scripts working. Local builds now always use HEAD.
+        #[arg(long, hide = true)]
         from_head: bool,
         /// Каталог stage.json и payload из доверенной Windows-сборки native-desktop.
         /// Без этого параметра и настроек распространения production собирает Windows на Mac.

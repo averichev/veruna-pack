@@ -139,7 +139,7 @@ pub fn clean(project: &Project) -> Result<()> {
 }
 
 // Keep the output directory reserved even if changes are staged locally.
-// For an explicit HEAD build, check the tree that git archive will read.
+// For local builds, check the tree that git archive will read.
 pub fn check_tree(project: &Project, committed: Option<&str>) -> Result<()> {
     let tracked = bytes(&project.root, &["ls-files", "-z", "--", "releases"])?;
     ensure!(

@@ -74,8 +74,15 @@ fn require_lock(
     }
 }
 
-fn unchanged(project: &Project, expected: &Plan, from_head: bool) -> Result<()> {
-    git::check_tree(project, from_head.then_some(&expected.source_commit))?;
+fn check_build_tree(project: &Project, plan: &Plan) -> Result<()> {
+    git::check_tree(
+        project,
+        plan.publication_blocked.then_some(&plan.source_commit),
+    )
+}
+
+fn unchanged(project: &Project, expected: &Plan) -> Result<()> {
+    check_build_tree(project, expected)?;
     let reloaded = project.reload_at(project.root.clone())?;
     ensure!(
         reloaded.fingerprint == project.fingerprint,
@@ -159,7 +166,6 @@ struct BuildSession {
     publication: PathBuf,
     cache: PathBuf,
     material: Option<Material>,
-    from_head: bool,
 }
 
 fn build_plans(project: &Project, windows_stage: Option<&Path>) -> Result<Vec<(Project, Plan)>> {
@@ -223,7 +229,6 @@ fn execute(
         publication: locks.join("publish.lock"),
         cache: common.join("veruna-pack-cache").join(scope),
         material: None,
-        from_head,
     };
     let plans = {
         let lock = open_lock(&session.publication)?;
@@ -233,6 +238,10 @@ fn execute(
     };
     let multiple = plans.len() > 1;
     for (selected, plan) in plans {
+        ensure!(
+            !from_head || plan.publication_blocked,
+            "--from-head доступен только для локальных сборок из production-профиля"
+        );
         if multiple {
             eprintln!(
                 "veruna-pack: локальная сборка {}",
@@ -251,11 +260,6 @@ fn run_plan(
     builder: &impl Fn(&Project, &Plan, &Path, &Path, &Material) -> Result<()>,
     verify: &impl Fn(&Project, &Plan, &Path) -> Result<()>,
 ) -> Result<()> {
-    let from_head = session.from_head;
-    ensure!(
-        !from_head || plan.publication_blocked,
-        "--from-head доступен только для локальных сборок из production-профиля"
-    );
     if plan.version.is_none() {
         if let Some(build) = &plan.previous_build {
             println!(
@@ -270,27 +274,20 @@ fn run_plan(
         );
         return Ok(());
     }
-    if from_head {
+    if plan.publication_blocked {
         eprintln!(
             "veruna-pack: сборка из коммита {}. Незакоммиченные изменения не войдут в комплект.",
             plan.source_commit
         );
     }
-    git::check_tree(project, from_head.then_some(&plan.source_commit))?;
+    check_build_tree(project, &plan)?;
     let relative = plan.release_dir.as_ref().unwrap();
     let output = prepare_output_dir(&project.root, relative.parent().unwrap())?;
     let destination = project.root.join(relative);
     if destination.try_exists()? {
         verify(project, &plan, &destination)
             .map_err(|error| release_conflict(project, &plan, &destination, error))?;
-        finalize(
-            project,
-            &plan,
-            &session.publication,
-            &destination,
-            None,
-            from_head,
-        )?;
+        finalize(project, &plan, &session.publication, &destination, None)?;
     } else {
         // Private keys are loaded only for a new build; verification/recovery needs public keys only.
         let material = match &session.material {
@@ -334,7 +331,6 @@ fn run_plan(
                 &session.publication,
                 &destination,
                 Some(&staged),
-                from_head,
             )
         })();
         if let Err(error) = result {
@@ -380,13 +376,12 @@ fn finalize(
     publication: &Path,
     destination: &Path,
     staged: Option<&Path>,
-    from_head: bool,
 ) -> Result<()> {
     // Recheck the plan, publish the directory and set the shared tag as one critical section.
     let lock = open_lock(publication)?;
     lock.lock()?;
     let _held = HeldLock(lock);
-    unchanged(project, plan, from_head)?;
+    unchanged(project, plan)?;
     if let Some(staged) = staged {
         ensure!(
             !destination.try_exists()?,

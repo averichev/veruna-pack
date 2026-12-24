@@ -447,15 +447,22 @@ shutil.copy(here / "tools.py", tools / "vpk")
 (tools / "vpk").chmod(0o755)
 script = repo / "run.sh"
 script.write_text("#!/bin/sh\nexit 98\n")
-build("macos", failure="Закоммитьте")
+git("add", "run.sh")
+scratch_file = repo / "untracked.txt"
+scratch_file.write_text("work in progress")
+# A distributable release still requires a clean checkout.
+vp("build", "--platform", "all", "--windows-stage", stage, failure="Закоммитьте")
 vp("build", "--from-head", "--platform", "all", "--windows-stage", stage, failure="только для локальных")
 next_win = plan("windows")
-vp("build", "--from-head", "--platform", "all")
+vp("build", "--platform", "macos")
 vp("verify", repo / next_mac["release_dir"])
+vp("build")
 vp("verify", repo / next_win["release_dir"])
 assert plan("macos") == next_mac and "v0.2.4" not in git("tag").splitlines()
-assert "exit 98" in script.read_text()
+assert "exit 98" in script.read_text() and "exit 98" in git("show", ":run.sh")
+assert scratch_file.read_text() == "work in progress"
 del env["FYVA_SIGNING_KEY"], env["FYVA_KEY_PASSPHRASE"]
 shutil.rmtree(tools)
+vp("build", "--platform", "windows")
 vp("build", "--from-head", "--platform", "macos")
-vp("build", "--from-head", "--platform", "all")
+vp("build", "--platform", "all")
