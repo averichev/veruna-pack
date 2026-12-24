@@ -22,6 +22,7 @@ use std::{collections::BTreeSet, env, fs, path::Path};
 
 use endpoint::Endpoint;
 use mapping::{Release, Upload};
+pub use wizard::together;
 
 struct Bundle {
     plan: plan::Plan,
@@ -33,6 +34,16 @@ struct Bundle {
 }
 
 impl Bundle {
+    fn private_dir() -> Result<tempfile::TempDir> {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        Ok(builder.prefix("veruna-publish-").tempdir()?)
+    }
+
     fn verify(project: &Project, directory: &Path) -> Result<Self> {
         ensure!(
             project.config.profile == Profile::NativeDesktop && project.targets().len() == 2,
@@ -43,6 +54,15 @@ impl Bundle {
 
     fn prepare(project: &Project, directory: &Path, endpoint: Option<&Endpoint>) -> Result<Self> {
         let plan = plan::calculate(project)?;
+        Self::prepare_plan(project, directory, endpoint, plan)
+    }
+
+    fn prepare_plan(
+        project: &Project,
+        directory: &Path,
+        endpoint: Option<&Endpoint>,
+        plan: plan::Plan,
+    ) -> Result<Self> {
         ensure!(plan.version.is_some(), "Нет плана для текущего коммита");
         if project.config.profile == Profile::NativeDesktop {
             ensure!(
@@ -54,13 +74,7 @@ impl Bundle {
             directory.symlink_metadata()?.is_dir(),
             "Нужен каталог выпуска без symlink"
         );
-        let mut builder = tempfile::Builder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(fs::Permissions::from_mode(0o700));
-        }
-        let dir = builder.prefix("veruna-publish-").tempdir()?;
+        let dir = Self::private_dir()?;
         // Never reopen the original files after verification, even for notes.
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
@@ -108,6 +122,52 @@ impl Bundle {
             plan,
             digest,
             release,
+        })
+    }
+
+    // Both directories must independently pass the single-target checks for
+    // this exact plan. Only move files from their verified private copies.
+    fn pair(project: &Project) -> Result<Self> {
+        let plan = plan::local_pair(project)?;
+        let version = plan
+            .version
+            .as_ref()
+            .context("Нет выпуска для текущего коммита")?
+            .to_string();
+        let dir = Self::private_dir()?;
+        let mut uploads = Vec::new();
+        let mut sums = String::new();
+        for target in project.targets() {
+            let mut selected = project.clone();
+            selected.select_platform(&target.os)?;
+            let component = plan.for_target(&selected);
+            let path = project.root.join(component.release_dir.as_ref().unwrap());
+            let checked = Self::prepare_plan(&selected, &path, None, component)
+                .with_context(|| format!("Проверьте сборку {}. Для обеих ОС выполните veruna-pack build --platform all", path.display()))?;
+            for file in checked.release.artifacts {
+                let destination = dir.path().join(&file.filename);
+                ensure!(
+                    !destination.try_exists()?,
+                    "Совпали имена файлов двух платформ"
+                );
+                fs::rename(checked.dir.path().join(&file.filename), destination)?;
+                sums.push_str(&format!("{}  {}\n", file.sha256, file.filename));
+                uploads.push(file);
+            }
+        }
+        fs::write(dir.path().join("SHA256SUMS"), sums)?;
+        let digest = artifacts::digest(&dir.path().join("SHA256SUMS"))?.1;
+        Ok(Self {
+            dir,
+            digest,
+            origin: project.origin.clone(),
+            slug: project.config.slug.clone(),
+            release: Release {
+                version,
+                notes: plan.changelog.clone(),
+                artifacts: uploads,
+            },
+            plan,
         })
     }
 

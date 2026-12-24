@@ -160,8 +160,8 @@ fn prepare_output_dir(root: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(directory)
 }
 
-// One application lock covers both local builds. Each target has its own version,
-// output directory and atomic commit, just like a single-platform invocation.
+// One application lock and one version cover both local builds. Each target
+// still has its own output directory and atomic commit for resumable builds.
 struct BuildSession {
     publication: PathBuf,
     cache: PathBuf,
@@ -177,17 +177,12 @@ fn build_plans(project: &Project, windows_stage: Option<&Path>) -> Result<Vec<(P
         return Ok(vec![(project.clone(), plan::calculate(project)?)]);
     }
 
-    let head = git::head(&project.root)?;
+    let shared = plan::local_pair(project)?;
     let mut plans = Vec::new();
     for target in project.targets() {
         let mut selected = project.clone();
         selected.select_platform(&target.os)?;
-        let plan = plan::calculate(&selected)?;
-        ensure!(plan.publication_blocked, "Ожидается локальная сборка");
-        ensure!(
-            plan.source_commit == head,
-            "Коммит изменился во время расчёта версий. Повторите build."
-        );
+        let plan = shared.for_target(&selected);
         plans.push((selected, plan));
     }
     Ok(plans)

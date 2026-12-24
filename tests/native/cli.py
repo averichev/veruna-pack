@@ -409,6 +409,7 @@ vp("build", "--platform", "windows", failure="состав", mode="windows-extra
 # Local "all" completes both targets from the same commit, with a resumable first output.
 vp("build", "--platform", "all", failure="VERSIONINFO", mode="windows-version")
 assert not (repo / win["release_dir"]).exists()
+vp("publish", "--together", "--dry-run", failure="Проверьте сборку")
 mac_sums = (repo / mac["release_dir"] / "SHA256SUMS").read_bytes()
 vp("build", "--platform", "all", mode="app-version")
 assert (repo / mac["release_dir"] / "SHA256SUMS").read_bytes() == mac_sums
@@ -440,7 +441,20 @@ for platform, single in [("windows", win), ("macos", mac)]:
     meta["publication_blocked"] = False
     (component / "release.json").write_text(json.dumps(meta))
     vp("verify", component, failure="publication_blocked")
+    vp("publish", "--together", "--dry-run", failure="publication_blocked")
     (component / "release.json").write_bytes(metadata)
+
+pair = json.loads(vp("publish", "--together", "--dry-run", "--json"))
+assert pair["requires_wizard"] and pair["can_publish"]
+assert pair["platforms"] == prod["platforms"] and pair["version"] == prod["version"]
+assert pair["source_commit"] == prod["source_commit"]
+assert len(pair["parts"]) == len(pair["release"]["artifacts"]) == 6
+assert {part["filename"] for part in pair["parts"]} == {
+    item["name"] for p in (mac, win)
+    for item in json.loads((repo / p["release_dir"] / "release.json").read_bytes())["artifacts"]}
+assert not (repo / prod["release_dir"]).exists()
+vp("publish", "--together", "--wizard", failure="требует терминал")
+vp("publish", "--together", "--dry-run", "--platform", "windows", failure="Нужны обе платформы")
 
 inventory = json.loads(vp("publish", "--dry-run", "--json"))
 assert inventory["manifest_url"] == prod["origin"] + "/fyva/manifest.json"
@@ -449,10 +463,10 @@ assert len([c for c in json.loads(vp("publish", "--platform", "windows", "--json
             if not c["reason"]]) == 1
 vp("publish", failure="требует терминал")
 
-# Another fix advances each local version even though the full release is still pending.
+# Another fix advances the common version even before the full release is tagged.
 git("commit", "--allow-empty", "-qm", "fix: incremental build")
 next_mac = plan("macos")
-assert next_mac["version"] == "0.2.4" and plan()["version"] == "0.2.3"
+assert next_mac["version"] == plan()["version"] == "0.2.4"
 assert next_mac["previous_build"] == dict(version=mac["version"], source_commit=mac["source_commit"])
 assert "production profile test" not in next_mac["changelog"]
 assert "incremental build" in next_mac["changelog"]
@@ -469,7 +483,10 @@ scratch_file.write_text("work in progress")
 vp("build", "--platform", "all", "--windows-stage", stage, failure="Закоммитьте")
 vp("build", "--from-head", "--platform", "all", "--windows-stage", stage, failure="только для локальных")
 next_win = plan("windows")
+assert next_win["version"] == next_mac["version"]
 vp("build", "--platform", "macos")
+assert plan("windows") == next_win
+vp("publish", "--together", "--dry-run", failure="Проверьте сборку")
 vp("verify", repo / next_mac["release_dir"])
 vp("build")
 vp("verify", repo / next_win["release_dir"])
@@ -481,3 +498,20 @@ shutil.rmtree(tools)
 vp("build", "--platform", "windows")
 vp("build", "--from-head", "--platform", "macos")
 vp("build", "--platform", "all")
+# Windows can also start a release on its own. The missing Mac build
+# reuses its number and change range even after a Mac-only release.
+env.update(FYVA_SIGNING_KEY=test_key, FYVA_KEY_PASSPHRASE=password)
+tools.mkdir()
+shutil.copy(here / "tools.py", tools / "vpk")
+(tools / "vpk").chmod(0o755)
+git("restore", "--source=HEAD", "--staged", "--worktree", "run.sh")
+git("commit", "--allow-empty", "-qm", "feat: mac first")
+vp("build", "--platform", "macos")
+git("commit", "--allow-empty", "-qm", "fix: windows first")
+vp("build", "--platform", "windows")
+for platform in ("macos", "windows", "all"):
+    assert plan(platform)["version"] == "0.3.1"
+vp("build", "--platform", "all")
+pair = json.loads(vp("publish", "--together", "--dry-run", "--json"))
+assert pair["version"] == "0.3.1" and "windows first" in pair["release"]["notes"]
+assert "mac first" not in pair["release"]["notes"]

@@ -55,7 +55,11 @@ enum Action {
     /// Мастер публикации в Релизы. С каталогом по умолчанию только локальная проверка.
     Publish {
         /// Без каталога найти сборки в releases/ выбранного приложения.
+        #[arg(group = "source")]
         directory: Option<PathBuf>,
+        /// Проверить обе локальные сборки macOS и Windows для одного выпуска через мастер.
+        #[arg(long, group = "source", conflicts_with_all = ["production", "staging", "manifest_url"])]
+        together: bool,
         /// Открыть мастер для конкретного комплекта. Требуется терминал.
         #[arg(long, group = "publish_mode", conflicts_with = "json")]
         wizard: bool,
@@ -79,7 +83,7 @@ enum Action {
         #[arg(long, group = "publish_mode")]
         check_remote: bool,
         /// Повторить только публичные GET без токена и POST.
-        #[arg(long, group = "publish_mode", requires = "directory")]
+        #[arg(long, group = "publish_mode", requires = "source")]
         check_only: bool,
         #[arg(long)]
         json: bool,
@@ -137,6 +141,7 @@ fn run() -> Result<()> {
         )?,
         Action::Publish {
             directory,
+            together,
             wizard,
             manifest_url,
             dry_run,
@@ -164,6 +169,9 @@ fn run() -> Result<()> {
             } else {
                 publish::Mode::Preview
             };
+            if together {
+                return publish::together(&project, mode, json);
+            }
             publish::run(
                 &project,
                 directory.as_deref(),

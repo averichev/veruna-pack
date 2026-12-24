@@ -6,6 +6,29 @@ use crate::{
 use dialoguer::{Confirm, Input};
 use ureq::Agent;
 
+pub fn together(project: &Project, mode: Mode, json: bool) -> Result<()> {
+    ensure!(
+        matches!(
+            mode,
+            Mode::Preview | Mode::Remote | Mode::CheckOnly | Mode::Wizard
+        ),
+        "Две локальные сборки можно отправлять только через мастер"
+    );
+    ensure!(
+        !matches!(mode, Mode::Wizard) || Selection::interactive(),
+        "Мастер публикации требует терминал вне CI. Для проверки используйте publish --together --dry-run"
+    );
+    let bundle = Bundle::pair(project)?;
+    if !matches!(mode, Mode::Wizard) {
+        return check(project, &bundle, mode, json);
+    }
+    let agent = http::agent(ureq::tls::TlsConfig::default());
+    let origin = bundle.origin.as_deref().context("Нет адреса Релизов")?;
+    let remote = Catalog::read(&agent, origin, &bundle.slug, None)?;
+    print_remote(&remote);
+    publish(project, &bundle, &agent, &remote)
+}
+
 fn print_remote(catalog: &Catalog) {
     if catalog.versions.is_empty() {
         println!("Опубликованных версий пока нет.");
@@ -40,18 +63,38 @@ fn print_local(local: &[local::Candidate]) {
     }
 }
 
-fn choose(project: &Project, local: &[local::Candidate]) -> Result<Option<std::path::PathBuf>> {
+enum Choice {
+    Directory(std::path::PathBuf),
+    Together(semver::Version),
+}
+
+fn choose(project: &Project, local: &[local::Candidate]) -> Result<Option<Choice>> {
     let choices: Vec<_> = local.iter().filter(|item| item.reason.is_none()).collect();
     if choices.is_empty() {
         println!("Нет новых комплектов для отправки.");
         return Ok(None);
     }
-    let mut labels: Vec<_> = choices.iter().map(|item| item.label()).collect();
+    let mut labels = Vec::new();
+    let mut options = Vec::new();
+    if project.platform.is_none()
+        && project.config.native.as_ref().and_then(|n| n.delivery) == Some(Delivery::Production)
+        && let Some(mac) = choices
+            .iter()
+            .find(|item| item.targets == ["darwin-universal"])
+        && choices
+            .iter()
+            .any(|item| item.targets == ["windows-x86_64"] && item.version == mac.version)
+    {
+        labels.push(format!("{} · macOS и Windows одним выпуском", mac.version));
+        options.push(Choice::Together(mac.version.clone()));
+    }
+    for item in choices {
+        labels.push(item.label());
+        options.push(Choice::Directory(project.root.join(&item.directory)));
+    }
     labels.push("Завершить без отправки".into());
     let index = selection::prompt("Какой комплект проверить и опубликовать?", &labels, 0)?;
-    Ok(choices
-        .get(index)
-        .map(|item| project.root.join(&item.directory)))
+    Ok(options.into_iter().nth(index))
 }
 
 pub(super) fn run(
@@ -135,7 +178,15 @@ pub(super) fn run(
     let path = match directory {
         Some(dir) => dir.to_path_buf(),
         None => match choose(project, &local)? {
-            Some(path) => path,
+            Some(Choice::Directory(path)) => path,
+            Some(Choice::Together(version)) => {
+                let bundle = Bundle::pair(project)?;
+                ensure!(
+                    bundle.plan.version.as_ref() == Some(&version),
+                    "План выпуска изменился. Повторите выбор."
+                );
+                return publish(project, &bundle, &agent, &remote);
+            }
             None => return Ok(()),
         },
     };
@@ -177,13 +228,15 @@ fn summary(bundle: &Bundle) {
         }
     }
     if bundle.plan.publication_blocked {
-        let checks = if bundle.plan.local_windows() {
+        let checks = if bundle.plan.is_local_pair() {
+            "Developer ID, нотариализация и Authenticode"
+        } else if bundle.plan.local_windows() {
             "Authenticode"
         } else {
             "Developer ID и нотариализация"
         };
         println!(
-            "\nОтдельная сборка без тега. Подпись обновления JWS проверена.\nМастер не проверяет системные подписи ({checks})."
+            "\nЛокальная сборка без тега. Подписи обновлений JWS проверены.\nМастер не проверяет системные подписи ({checks})."
         );
     }
 }
@@ -201,11 +254,12 @@ fn authorize(project: &Project, bundle: &Bundle) -> Result<()> {
     );
     if bundle.plan.publication_blocked {
         ensure!(
-            project.platform.is_some()
+            bundle.plan.is_local_pair() == project.platform.is_none()
+                && bundle.release.artifacts.len() == 3 * project.targets().len()
                 && bundle.plan.delivery == Some(Delivery::Production)
                 && bundle.origin.as_deref() == Some(staging::PRODUCTION)
                 && bundle.plan.tag.is_none(),
-            "Неверная отдельная сборка native-desktop"
+            "Неверная локальная сборка native-desktop"
         );
     } else {
         let tag = bundle.plan.tag.as_deref().context("Нет тега выпуска")?;
@@ -234,6 +288,8 @@ pub(super) fn check(project: &Project, bundle: &Bundle, mode: Mode, json: bool) 
             summary(bundle);
             if let Some(reason) = reason {
                 println!("Отправка недоступна. {reason}");
+            } else if bundle.plan.is_local_pair() {
+                println!("Для совместной отправки запустите veruna-pack publish --together");
             } else {
                 println!("Для отправки запустите veruna-pack publish");
             }
@@ -351,8 +407,14 @@ fn publish(project: &Project, bundle: &Bundle, agent: &Agent, remote: &Catalog) 
         "После выбора изменилось состояние Релизов. Повторите проверку"
     );
     let current = project.reload_at(project.root.clone())?;
+    let paired = bundle.plan.is_local_pair();
+    let current_plan = if paired {
+        plan::local_pair(&current)?
+    } else {
+        plan::calculate(&current)?
+    };
     ensure!(
-        current.fingerprint == project.fingerprint && plan::calculate(&current)? == bundle.plan,
+        current.fingerprint == project.fingerprint && current_plan == bundle.plan,
         "После выбора изменился проект или план выпуска. Повторите проверку"
     );
     authorize(&current, bundle)?;
@@ -361,9 +423,11 @@ fn publish(project: &Project, bundle: &Bundle, agent: &Agent, remote: &Catalog) 
         "Релизы приняли выпуск. {}",
         serde_json::to_string(&receipt)?
     );
-    public::check(agent, origin, bundle, Some(receipt.published_at)).context(
-        "POST принят, но чтение не подтверждено. Повторите только publish <каталог> --check-only",
-    )?;
+    public::check(agent, origin, bundle, Some(receipt.published_at)).context(if paired {
+        "POST принят, но чтение не подтверждено. Повторите только publish --together --check-only"
+    } else {
+        "POST принят, но чтение не подтверждено. Повторите только publish <каталог> --check-only"
+    })?;
     println!(
         "Опубликована и проверена версия {} · {origin}/{}",
         bundle.release.version, bundle.slug

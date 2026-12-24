@@ -52,7 +52,7 @@ fn parse_receipt(code: u16, bytes: &[u8], version: &str) -> Result<Receipt> {
     Ok(r)
 }
 
-const UNKNOWN: &str = "Результат POST неизвестен. Сначала выполните veruna-pack publish <каталог> --check-remote --json. Только при отсутствии версии повторите исходную команду с теми же файлами и CHANGELOG.md, без пересборки.";
+const UNKNOWN: &str = "Результат POST неизвестен. Сначала выполните veruna-pack publish <каталог> --check-remote --json. Для пары локальных сборок вместо каталога укажите --together. Только при отсутствии версии повторите исходную команду с теми же файлами и CHANGELOG.md, без пересборки.";
 
 fn rejection(code: u16) -> &'static str {
     match code {

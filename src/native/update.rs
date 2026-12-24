@@ -134,6 +134,7 @@ pub(super) fn check_build(
     project: &Project,
     saved: &artifacts::Manifest,
     directory: &Path,
+    target: &Target,
 ) -> Result<()> {
     verified_payload(
         project,
@@ -141,7 +142,7 @@ pub(super) fn check_build(
         &saved.version,
         &saved.source_commit,
         directory,
-        project.platform.as_ref().unwrap(),
+        target,
     )?;
     Ok(())
 }

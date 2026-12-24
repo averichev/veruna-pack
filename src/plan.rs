@@ -159,56 +159,10 @@ pub(crate) fn check_notes(notes: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn calculate(project: &Project) -> Result<Plan> {
-    git::complete(&project.root)?;
-    let sha = git::head(&project.root)?;
-    if project.origin.is_some() {
-        crate::staging::check_sources(project, &sha)?;
-    }
-    let tags = git::read(&project.root, &["tag", "--color=never", "--merged", &sha])?;
-    let mut stable = Vec::new();
-    for tag in tags.lines() {
-        if let Some(value) = tag.strip_prefix('v')
-            && let Ok(version) = stable_version(value)
-        {
-            stable.push((
-                version,
-                tag.to_owned(),
-                git::tag_commit(&project.root, tag)?
-                    .with_context(|| format!("Тег {tag} исчез во время расчёта версии"))?,
-            ));
-        }
-    }
-    stable.sort_by(|a, b| b.0.cmp(&a.0));
-    let at_head = stable.iter().find(|(_, _, commit)| commit == &sha);
-    let previous = stable
-        .iter()
-        .find(|(_, tag, _)| at_head.is_none_or(|(_, current, _)| tag != current));
-    if let (Some(current), Some(previous)) = (at_head, previous) {
-        ensure!(
-            current.0 > previous.0,
-            "Версия тега на HEAD не выше предыдущего достижимого релиза"
-        );
-    }
-    let delivery = project.config.native.as_ref().and_then(|n| n.delivery);
-    let publication_blocked =
-        delivery == Some(crate::native::Delivery::Production) && project.platform.is_some();
-    let mut base = previous.map(|(v, _, _)| v).unwrap_or(&project.base_version);
-    let mut range = previous
-        .map(|(_, _, commit)| format!("{commit}..{sha}"))
-        .unwrap_or_else(|| sha.clone());
-    let (previous_build, existing_version) = if publication_blocked && at_head.is_none() {
-        crate::native::local_history(project, &sha, &range, base)?
-    } else {
-        (None, None)
-    };
-    if let Some(build) = &previous_build {
-        base = &build.version;
-        range = format!("{}..{sha}", build.source_commit);
-    }
+fn changes(project: &Project, range: &str) -> Result<(u8, BTreeMap<usize, Vec<String>>)> {
     let log = git::bytes(
         &project.root,
-        &["log", "--reverse", "--format=%H%x00%B%x00", &range],
+        &["log", "--reverse", "--format=%H%x00%B%x00", range],
     )?;
     let log = String::from_utf8(log)?;
     let mut parts = log.split('\0');
@@ -254,6 +208,79 @@ pub fn calculate(project: &Project) -> Result<Plan> {
         impact = impact.max(change.impact);
         groups.entry(change.group).or_default().push(change.text);
     }
+    Ok((impact, groups))
+}
+
+pub fn calculate(project: &Project) -> Result<Plan> {
+    let local = project.platform.is_some()
+        && project.config.native.as_ref().and_then(|n| n.delivery)
+            == Some(crate::native::Delivery::Production);
+    calculate_inner(project, local)
+}
+
+// Local builds share a plan but have separate directories, even when both
+// platforms are selected. This plan can never reserve a distribution tag.
+pub fn local_pair(project: &Project) -> Result<Plan> {
+    ensure!(
+        project.platform.is_none()
+            && project.config.native.as_ref().and_then(|n| n.delivery)
+                == Some(crate::native::Delivery::Production),
+        "Нужны обе платформы профиля native-desktop с delivery = production"
+    );
+    calculate_inner(project, true)
+}
+
+fn calculate_inner(project: &Project, publication_blocked: bool) -> Result<Plan> {
+    git::complete(&project.root)?;
+    let sha = git::head(&project.root)?;
+    if project.origin.is_some() {
+        crate::staging::check_sources(project, &sha)?;
+    }
+    let tags = git::read(&project.root, &["tag", "--color=never", "--merged", &sha])?;
+    let mut stable = Vec::new();
+    for tag in tags.lines() {
+        if let Some(value) = tag.strip_prefix('v')
+            && let Ok(version) = stable_version(value)
+        {
+            stable.push((
+                version,
+                tag.to_owned(),
+                git::tag_commit(&project.root, tag)?
+                    .with_context(|| format!("Тег {tag} исчез во время расчёта версии"))?,
+            ));
+        }
+    }
+    stable.sort_by(|a, b| b.0.cmp(&a.0));
+    let at_head = stable.iter().find(|(_, _, commit)| commit == &sha);
+    let previous = stable
+        .iter()
+        .find(|(_, tag, _)| at_head.is_none_or(|(_, current, _)| tag != current));
+    if let (Some(current), Some(previous)) = (at_head, previous) {
+        ensure!(
+            current.0 > previous.0,
+            "Версия тега на HEAD не выше предыдущего достижимого релиза"
+        );
+    }
+    let delivery = project.config.native.as_ref().and_then(|n| n.delivery);
+    let production = delivery == Some(crate::native::Delivery::Production);
+    let mut base = previous.map(|(v, _, _)| v).unwrap_or(&project.base_version);
+    let tag_range = previous
+        .map(|(_, _, commit)| format!("{commit}..{sha}"))
+        .unwrap_or_else(|| sha.clone());
+    // Both local targets and the publisher must choose the same number. A
+    // tagged distribution must also remain verifiable from a clean Git clone.
+    let (previous_build, existing_version) =
+        if production && (at_head.is_none() || publication_blocked) {
+            crate::native::local_history(project, &sha, &tag_range, base)?
+        } else {
+            (None, None)
+        };
+    let (impact, mut groups) = if let Some(build) = &previous_build {
+        base = &build.version;
+        changes(project, &format!("{}..{sha}", build.source_commit))?
+    } else {
+        changes(project, &tag_range)?
+    };
     let (version, bump) = if let Some((version, _, _)) = at_head {
         (Some(version.clone()), None)
     } else if impact == 0 {
@@ -280,6 +307,11 @@ pub fn calculate(project: &Project) -> Result<Plan> {
     }
     let mut changelog = String::new();
     if let Some(version) = &version {
+        // Full release notes always span Git tags, including after the new
+        // tag has been created and local build directories have been archived.
+        if !publication_blocked && previous_build.is_some() {
+            groups = changes(project, &tag_range)?.1;
+        }
         changelog = format!("# Версия {version}\n");
         for (index, entries) in groups {
             changelog.push_str(&format!("\n## {}\n\n", GROUPS[index]));
@@ -290,7 +322,7 @@ pub fn calculate(project: &Project) -> Result<Plan> {
             }
         }
     }
-    if delivery == Some(crate::native::Delivery::Production) {
+    if production {
         check_notes(&changelog)?;
     }
     let mut plan = Plan {
@@ -301,11 +333,14 @@ pub fn calculate(project: &Project) -> Result<Plan> {
             .map(|_| project.fingerprint.clone()),
         delivery,
         origin: project.origin.clone(),
-        test_only: project.config.native.is_some()
-            && delivery != Some(crate::native::Delivery::Production),
+        test_only: project.config.native.is_some() && !production,
         source_commit: sha,
         previous_tag: previous.map(|(_, t, _)| t.clone()),
-        previous_build,
+        previous_build: if publication_blocked {
+            previous_build
+        } else {
+            None
+        },
         tag: None,
         publication_blocked,
         version,
@@ -320,12 +355,24 @@ pub fn calculate(project: &Project) -> Result<Plan> {
 }
 
 impl Plan {
+    pub fn for_target(&self, selected: &Project) -> Self {
+        let mut plan = self.clone();
+        plan.set_targets(selected);
+        plan
+    }
+
     pub fn local_windows(&self) -> bool {
         self.publication_blocked && self.platforms == ["windows-x86_64"]
     }
 
+    pub fn is_local_pair(&self) -> bool {
+        self.publication_blocked && self.platforms.len() == 2
+    }
+
     pub fn warning(&self) -> &'static str {
-        if self.local_windows() {
+        if self.is_local_pair() {
+            "Локальные сборки macOS и Windows без тега. Отправка только через мастер publish."
+        } else if self.local_windows() {
             "Production для Windows. Отдельная сборка без тега. Отправка только через мастер publish."
         } else if self.publication_blocked {
             "Production для macOS. Отдельная сборка без тега. Отправка только через мастер publish."
@@ -346,8 +393,8 @@ impl Plan {
             .collect();
         if let Some(version) = &self.version {
             self.tag = (!self.publication_blocked).then(|| format!("v{version}"));
-            self.release_dir =
-                Some(project.release_path(&version.to_string(), project.platform.as_ref()));
+            self.release_dir = (!self.is_local_pair())
+                .then(|| project.release_path(&version.to_string(), project.platform.as_ref()));
             self.files = artifacts::release_files(&artifacts::specs(project, self));
         }
     }
@@ -377,7 +424,7 @@ impl Plan {
                 self.tag.as_deref().unwrap_or("не создаётся"),
                 self.platforms.join(", ")
             ));
-            let directory = self.release_dir.as_ref().unwrap();
+            let directory = self.release_dir.as_deref().unwrap_or(Path::new(""));
             for file in &self.files {
                 output.push_str(&format!("  {}\n", directory.join(file).display()));
             }

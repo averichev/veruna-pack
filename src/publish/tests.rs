@@ -37,11 +37,16 @@ fn publish_is_opt_in_and_modes_are_exclusive() {
         vec!["vp", "publish"],
         vec!["vp", "publish", "--check-remote", "--json"],
         vec!["vp", "publish", "directory", "--wizard"],
+        vec!["vp", "publish", "--together", "--dry-run", "--json"],
+        vec!["vp", "publish", "--together", "--check-only"],
     ] {
         assert!(crate::Cli::try_parse_from(args).is_ok());
     }
     for flag in ["--staging", "--production", "--check-only"] {
         assert!(crate::Cli::try_parse_from(["vp", "publish", flag]).is_err());
+    }
+    for flag in ["--staging", "--production", "directory"] {
+        assert!(crate::Cli::try_parse_from(["vp", "publish", "--together", flag]).is_err());
     }
     for (a, b) in [
         ("--wizard", "--json"),
@@ -389,6 +394,12 @@ fn profile_loopback() -> Result<()> {
     let mut bundle = match env::var("TEST_PROFILE")?.as_str() {
         "standalone" => signed_fixture(false)?,
         "tauri" => signed_fixture(true)?,
+        "pair" => {
+            let project = Project::discover(&env::current_dir()?, Selection::default())?;
+            let pair = Bundle::pair(&project)?;
+            ensure!(pair.plan.publication_blocked && pair.release.artifacts.len() == 6);
+            pair
+        }
         "native" => {
             let path = std::path::PathBuf::from(env::var("TEST_RELEASE_DIR")?);
             let mut project = Project::discover(&env::current_dir()?, Selection::default())?;

@@ -12,6 +12,7 @@ helpers = runpy.run_path(str(root / 'scripts/fyva-releases.py'))
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--releases', type=Path, default=root.parent / 'Релизы')
 parser.add_argument('--native', type=Path, nargs='+', help='Separate Fyva builds from the same checkout')
+parser.add_argument('--together', type=Path, help='Fyva checkout with matching local builds of both platforms')
 args = parser.parse_args()
 os.umask(0o077)
 build = helpers['cargo_binary']
@@ -41,4 +42,7 @@ def check(profile, directories):
 check('standalone', [root])
 check('tauri', [root])
 if args.native:
-    check('native', args.native)
+    for directory in args.native:
+        check('native', [directory])
+if args.together:
+    check('pair', [args.together])
