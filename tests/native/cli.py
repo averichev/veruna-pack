@@ -148,7 +148,13 @@ git("config", "user.email", "test@example.invalid")
 config = (here.parents[1] / "examples/fyva.release.toml").read_text()
 config = config.replace("release/identity.json", "identity.json")
 config = config.replace("FYVA_SIGNING_KEY", "TEST_KEY").replace("FYVA_KEY_PASSPHRASE", "TEST_PASSWORD")
-(repo / "release.toml").write_text(config)
+# The first release supplies its own ICO. Later releases omit the option.
+icon = repo / "assets/app icon.ico"
+icon.parent.mkdir()
+bitmap = struct.pack("<IiiHHIIiiII", 40, 16, 32, 1, 32, 0, 0, 0, 0, 0, 0) + b"\x10\x20\x80\xff" * 256 + bytes(64)
+icon.write_bytes(struct.pack("<HHHBBBBHHII", 0, 1, 1, 16, 16, 0, 0, 1, 32, len(bitmap), 22) + bitmap)
+git("add", "assets/app icon.ico")
+(repo / "release.toml").write_text(config.replace("[native.windows]", '[native.windows]\nicon = "assets/app icon.ico"'))
 (repo / "Cargo.toml").write_text("[package]\nname='test'\nversion='0.2.0'\n")
 (repo / "identity.json").write_text(json.dumps(dict(product_id=str(uuid.uuid4()),
     updates=dict(public_key=dict(kty="OKP", crv="Ed25519", x=public)))))
@@ -222,6 +228,7 @@ for mode, error in [
     ("delta", "один Full"), ("extra", "Лишний файл"), ("hash", "SHA-256"), ("size", "SHA-256"),
     ("path", "индексе"), ("case", "индексе"), ("id", "индексе"), ("channel", "индексе"),
     ("version", "индексе"), ("replace", "vpk изменил"), ("nuspec", "nuspec"),
+    ("missing-icon", "setup.ico"), ("replace-icon", "vpk изменил setup.ico"),
     ("traversal", "путь ZIP"), ("setup", "Windows Setup"),
     ("trailing", "Windows Setup"), ("bad-padding", "WIN_CERTIFICATE"),
     ("bad-range", "Windows Setup"), ("bad-table", "Windows Setup"),

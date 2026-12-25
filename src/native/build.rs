@@ -108,11 +108,18 @@ pub fn build(
         let channel = native.channel(target);
         let mut cmd = process::command(project, "vpk", work);
         let mut signed_windows = false;
+        let mut icon_digest = None;
         let mut signed_pkg = false;
         let mut notarized = false;
         let (exe, signer) = if target.os == "windows" {
             cmd.args(["[win]", "pack", "--runtime", "win-x64"]);
-            let exe = &native.windows.as_ref().unwrap().main_exe;
+            let windows = native.windows.as_ref().unwrap();
+            let exe = &windows.main_exe;
+            if let Some(icon) = &windows.icon {
+                let path = project.root.join(&project.config.app).join(icon);
+                icon_digest = Some(artifacts::digest(&path)?);
+                cmd.arg("--icon").arg(path);
+            }
             if let Some(tool) = option("VERUNA_WINDOWS_SIGNER")? {
                 ensure!(
                     Path::new(&tool).is_absolute()
@@ -225,6 +232,7 @@ pub fn build(
             &dir.join(&names.package),
             original,
             digest,
+            icon_digest,
             signer.as_deref().map(|id| (exe.as_str(), id)),
         )?;
         for name in [names.package, names.installer] {

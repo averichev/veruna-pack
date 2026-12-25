@@ -54,6 +54,8 @@ struct Mac {
 struct Windows {
     main_exe: String,
     channel: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon: Option<PathBuf>,
 }
 
 fn name(s: &str) -> bool {
@@ -124,6 +126,14 @@ impl Native {
             );
         }
         if let Some(w) = &self.windows {
+            if let Some(icon) = &w.icon {
+                relative(icon).context("native.windows.icon")?;
+                ensure!(
+                    icon.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("ico")),
+                    "Для native.windows.icon требуется файл .ico"
+                );
+            }
             ensure!(
                 windows_name(&self.pack_id),
                 "Недопустимый native.pack_id для Windows"
@@ -173,6 +183,9 @@ impl Native {
         source(config.signing.identity.as_ref().unwrap())?;
         if let Some(m) = &self.macos {
             source(&config.app.join(&m.stage_script)).context("native.macos.stage_script")?;
+        }
+        if let Some(icon) = self.windows.as_ref().and_then(|w| w.icon.as_ref()) {
+            source(&config.app.join(icon)).context("native.windows.icon")?;
         }
         Ok(())
     }

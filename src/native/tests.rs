@@ -64,6 +64,37 @@ fn explicit_profile_only_and_safe_names() -> Result<()> {
 }
 
 #[test]
+fn windows_icon_is_an_optional_source_file() -> Result<()> {
+    let f = fixture("0.2.0");
+    let settings = f.root.join("release.toml");
+    let write = |path: &str| {
+        fs::write(
+            &settings,
+            config().replace(
+                "[native.windows]",
+                &format!("[native.windows]\nicon = '{path}'"),
+            ),
+        )
+    };
+    let original = f.discover()?;
+    for path in ["../logo.ico", "/logo.ico", "run.sh", "missing.ico"] {
+        write(path)?;
+        assert!(format!("{:#}", f.discover().unwrap_err()).contains("native.windows.icon"));
+    }
+    let file = f.root.join("logo.ico");
+    fs::write(&file, b"fixture")?;
+    write("logo.ico")?;
+    assert_ne!(original.fingerprint, f.discover()?.fingerprint);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&file, f.root.join("link.ico"))?;
+        write("link.ico")?;
+        assert!(f.discover().is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn native_version_limits_apply_after_bump_and_to_tags() -> Result<()> {
     let f = fixture("1.2.65534");
     let p = f.discover()?;

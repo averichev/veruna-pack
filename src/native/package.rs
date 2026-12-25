@@ -148,14 +148,22 @@ pub(super) fn check_input(
     path: &Path,
     file: &str,
     digest: (u64, String),
+    icon_digest: Option<(u64, String)>,
     mac_signer: Option<(&str, &str)>,
 ) -> Result<()> {
     let mut pkg = Package::open(path)?;
-    let bytes = pkg.read(&format!("lib/app/{file}"), digest.0)?;
-    ensure!(
-        (bytes.len() as u64, format!("{:x}", Sha256::digest(&bytes))) == digest,
-        "vpk изменил {file}"
-    );
+    let mut check = |name: &str, digest: (u64, String)| -> Result<()> {
+        let bytes = pkg.read(name, digest.0)?;
+        ensure!(
+            (bytes.len() as u64, format!("{:x}", Sha256::digest(&bytes))) == digest,
+            "vpk изменил {name}"
+        );
+        Ok(())
+    };
+    check(&format!("lib/app/{file}"), digest)?;
+    if let Some(icon) = icon_digest {
+        check("setup.ico", icon)?;
+    }
     if let Some((exe, expected)) = mac_signer {
         // verify_pkg also compares these bytes against the signed .app in the installer.
         let binary = tempfile::NamedTempFile::new()?;

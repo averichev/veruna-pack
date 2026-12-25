@@ -103,8 +103,13 @@ def pack():
     channel = "win-x64" if windows else "osx-universal"
     main = "fyva.exe" if windows else "Fyva"
     expected = {"--packId": "Fyva", "--channel": channel, "--mainExe": main, "--delta": "None"}
+    icon = None
     if windows:
         expected["--runtime"] = "win-x64"
+        snapshot = Path.cwd() / "source"
+        if 'icon = "assets/app icon.ico"' in (snapshot / "release.toml").read_text():
+            icon = snapshot / "assets/app icon.ico"
+            assert Path(options.pop("--icon")) == icon
         assert source.parent == Path.cwd() and [f.name for f in source.iterdir()] == [main]
     else:
         expected.update({"--bundleId": "local.fyva.Fyva", "--packTitle": "Fyva", "--signAppIdentity": identity})
@@ -123,6 +128,9 @@ def pack():
     with zipfile.ZipFile(package, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("Fyva.nuspec", spec)
         if windows:
+            if icon and mode != "missing-icon":
+                data = icon.read_bytes()
+                archive.writestr("setup.ico", data if mode != "replace-icon" else data[:-1] + b"!")
             exe = (source / main).read_bytes()
             archive.writestr("lib/app/" + main, (exe[:-1] + b"!" if mode == "replace" else exe))
             archive.writestr("lib/app/sq.version", spec)
