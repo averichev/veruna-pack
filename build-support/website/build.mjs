@@ -16,7 +16,7 @@ function local(url, dir = root) {
   const name = decodeURIComponent(url.split(/[?#]/, 1)[0]);
   const path = name.startsWith('/') ? resolve(root, '.' + name) : resolve(dir, name);
   const allowed = file => relative(root, file).split(sep).every(part =>
-    !part.startsWith('.') && part !== 'node_modules' && part !== 'website-dist');
+    !part.startsWith('.') && !['node_modules', 'website-dist', 'website-lighthouse'].includes(part));
   if (!allowed(path) || !existsSync(path) || !allowed(realpathSync(path)) || !statSync(path).isFile()) {
     throw Error(`Ресурс не найден или находится вне каталога сайта: ${url}`);
   }
@@ -231,13 +231,6 @@ if (process.env.PUBLIC_SITE_URL) {
   }
   set(canonical, 'href', url.href);
 }
-let robots = 'User-agent: *\nAllow: /\n';
-const origin = canonical && attr(canonical, 'href');
-if (origin && /^https:\/\/[a-z0-9.-]+(:\d+)?\/$/i.test(origin)) {
-  robots += `Sitemap: ${origin}sitemap.xml\n`;
-  write('sitemap.xml', `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}</loc></url></urlset>\n`);
-}
-write('robots.txt', robots);
 write('_headers', `/
   Cache-Control: no-cache
 /index.html

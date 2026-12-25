@@ -1,3 +1,4 @@
+mod indexing;
 mod public_url;
 
 use crate::{git, node, process};
@@ -11,6 +12,8 @@ use std::{
 
 // The marker also keeps the generated folder out of Git without editing a project.
 const MARKER: &str = "# veruna-pack website-dist\n*\n";
+const REPORT_MARKER: &str = "# veruna-pack website-lighthouse\n*\n";
+const CHROME: &str = include_str!("../build-support/website/chrome.mjs");
 
 enum Builder {
     Html,
@@ -73,6 +76,10 @@ impl Site {
         Ok(None)
     }
 
+    fn reports(&self) -> PathBuf {
+        self.output.with_file_name("website-lighthouse")
+    }
+
     pub fn plan(&self, json: bool) -> Result<()> {
         let builder = match self.builder {
             Builder::Html => "HTML",
@@ -86,15 +93,17 @@ impl Site {
                     "builder": builder.to_ascii_lowercase(),
                     "source_dir": self.source,
                     "output_dir": self.output,
+                    "lighthouse_dir": self.reports(),
                     "public_site_url": self.public_url.as_ref().map(|url| &url.value),
                     "public_site_url_source": self.public_url.as_ref().map(|url| url.source),
                 }))?
             );
         } else {
             println!(
-                "Статический сайт ({builder}): {}\nРезультат: {}",
+                "Статический сайт ({builder}): {}\nРезультат: {}\nОтчёты Lighthouse: {}",
                 self.source.display(),
-                self.output.display()
+                self.output.display(),
+                self.reports().display()
             );
             if let Some(url) = &self.public_url {
                 println!("PUBLIC_SITE_URL={} ({})", url.value, url.source);
@@ -121,6 +130,7 @@ impl Site {
                 "sizes.mjs",
                 include_str!("../build-support/website/sizes.mjs"),
             ),
+            ("chrome.mjs", CHROME),
         ] {
             fs::write(cwd.join(name), bytes)?;
         }
@@ -145,9 +155,15 @@ impl Site {
         .context("Для сборки Astro откройте каталог сайта в Git-репозитории")?;
         for name in std::str::from_utf8(&files)?.split_terminator('\0') {
             let path = Path::new(name);
-            if ["node_modules", ".astro", "dist", "website-dist"]
-                .iter()
-                .any(|dir| path.starts_with(dir))
+            if [
+                "node_modules",
+                ".astro",
+                "dist",
+                "website-dist",
+                "website-lighthouse",
+            ]
+            .iter()
+            .any(|dir| path.starts_with(dir))
                 || name.starts_with(".env")
             {
                 continue;
@@ -174,13 +190,7 @@ impl Site {
         Ok(())
     }
 
-    pub fn build(&self) -> Result<()> {
-        let tools = tempfile::tempdir()?;
-        let cwd = tools.path();
-        match self.builder {
-            Builder::Html => Self::prepare_html(cwd)?,
-            Builder::Astro => self.prepare_astro(cwd)?,
-        }
+    fn install_tools(cwd: &Path) -> Result<node::Runtime> {
         let node = node::resolve_for(cwd, Path::new("."), &[])?;
         process::run(
             node.isolated("npm", cwd)?.args([
@@ -192,14 +202,32 @@ impl Site {
                 "--include=dev",
                 "--include=optional",
             ]),
-            "подготовка инструментов сборки сайта",
+            "установка зависимостей во\u{00a0}временном каталоге",
         )?;
+        Ok(node)
+    }
 
+    fn stage(&self, prefix: &str) -> Result<(tempfile::TempDir, PathBuf)> {
         let stage = tempfile::Builder::new()
-            .prefix(".website-dist-")
+            .prefix(prefix)
             .tempdir_in(self.output.parent().unwrap())?;
+        // Keep partial HTML and reports out of Git throughout long builds.
+        fs::write(stage.path().join(".gitignore"), "*\n")?;
         let next = stage.path().join("next");
         fs::create_dir(&next)?;
+        Ok((stage, next))
+    }
+
+    pub fn build(&self, lighthouse: &str) -> Result<()> {
+        let tools = tempfile::tempdir()?;
+        let cwd = tools.path();
+        match self.builder {
+            Builder::Html => Self::prepare_html(cwd)?,
+            Builder::Astro => self.prepare_astro(cwd)?,
+        }
+        let node = Self::install_tools(cwd)?;
+
+        let (stage, next) = self.stage(".website-dist-")?;
         let mut build = node.isolated("node", cwd)?;
         if let Some(url) = &self.public_url {
             eprintln!(
@@ -242,42 +270,101 @@ impl Site {
                     .is_ok_and(|m| m.is_file()),
             "Сборка не создала index.html в корне сайта. Проверьте, что сайт статический"
         );
+        drop(tools);
+        eprintln!("veruna-pack: проверка robots.txt и\u{00a0}карты сайта");
+        let pages = indexing::prepare(&next, self.public_url.as_ref().map(|u| u.value.as_str()))?;
         fs::File::create_new(next.join(".gitignore"))
             .context("Не удалось создать служебный .gitignore в корне готового сайта")?
             .write_all(MARKER.as_bytes())?;
-        self.replace(stage, &next)?;
+        Self::replace(&self.output, stage, &next, MARKER)?;
         println!("Сайт собран: {}", self.output.display());
+        if lighthouse != "off"
+            && let Err(error) = self.audit(&pages, lighthouse)
+        {
+            eprintln!(
+                "veruna-pack: предупреждение. Отчёты Lighthouse не\u{00a0}обновлены. {error:#}"
+            );
+        }
         Ok(())
     }
 
-    fn replace(&self, stage: tempfile::TempDir, next: &Path) -> Result<()> {
+    fn audit(&self, pages: &[indexing::Page], mode: &str) -> Result<()> {
+        let tools = tempfile::tempdir()?;
+        let cwd = tools.path();
+        for (name, bytes) in [
+            (
+                "package.json",
+                include_str!("../build-support/lighthouse/package.json"),
+            ),
+            (
+                "package-lock.json",
+                include_str!("../build-support/lighthouse/package-lock.json"),
+            ),
+            (
+                "audit.mjs",
+                include_str!("../build-support/lighthouse/audit.mjs"),
+            ),
+            ("chrome.mjs", CHROME),
+        ] {
+            fs::write(cwd.join(name), bytes)?;
+        }
+        fs::write(cwd.join("pages.json"), serde_json::to_vec(pages)?)?;
+        let node = Self::install_tools(cwd)?;
+        let output = self.reports();
+        let (stage, next) = self.stage(".website-lighthouse-")?;
+        let mut audit = node.isolated("node", cwd)?;
+        if let Some(path) = std::env::var_os("CHROME_PATH") {
+            audit.env("CHROME_PATH", path);
+        }
+        process::run(
+            audit
+                .arg("audit.mjs")
+                .arg(&self.output)
+                .arg(&next)
+                .arg(mode),
+            "локальная проверка сайта в\u{00a0}Lighthouse",
+        )?;
+        fs::File::create_new(next.join(".gitignore"))?.write_all(REPORT_MARKER.as_bytes())?;
+        Self::replace(&output, stage, &next, REPORT_MARKER)?;
+        println!("Отчёты Lighthouse: {}", output.display());
+        Ok(())
+    }
+
+    fn replace(
+        output: &Path,
+        stage: tempfile::TempDir,
+        next: &Path,
+        expected_marker: &str,
+    ) -> Result<()> {
         let previous = stage.path().join("previous");
-        let exists = match self.output.symlink_metadata() {
+        let exists = match output.symlink_metadata() {
             Ok(meta) => {
-                let marker = self.output.join(".gitignore");
+                let marker = output.join(".gitignore");
                 ensure!(
                     meta.is_dir()
-                        && (fs::read_dir(&self.output)?.next().is_none()
+                        && (fs::read_dir(output)?.next().is_none()
                             || (marker.symlink_metadata().is_ok_and(|m| m.is_file())
-                                && fs::read_to_string(marker).is_ok_and(|text| text == MARKER))),
+                                && fs::read_to_string(marker)
+                                    .is_ok_and(|text| text == expected_marker))),
                     "В {} уже есть посторонние файлы или ссылка. Переместите их перед сборкой",
-                    self.output.display()
+                    output.display()
                 );
-                fs::rename(&self.output, &previous)?;
+                fs::rename(output, &previous)?;
                 true
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         };
-        if let Err(error) = fs::rename(next, &self.output) {
-            if exists && let Err(restore) = fs::rename(&previous, &self.output) {
+        if let Err(error) = fs::rename(next, output) {
+            if exists && let Err(restore) = fs::rename(&previous, output) {
                 let _ = stage.keep();
                 anyhow::bail!(
-                    "Ошибка замены сайта: {error}. Ошибка восстановления: {restore}. Предыдущая сборка сохранена в {}",
+                    "Ошибка замены каталога: {error}. Ошибка восстановления: {restore}. Предыдущая версия сохранена в\u{00a0}{}",
                     previous.display()
                 );
             }
-            return Err(error).context("Не удалось заменить сборку сайта");
+            return Err(error)
+                .with_context(|| format!("Не\u{00a0}удалось заменить {}", output.display()));
         }
         Ok(())
     }
@@ -286,6 +373,27 @@ impl Site {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_partial_reports_out_of_git_and_protects_unmanaged_reports() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        git::bytes(root, &["init", "-b", "main"])?;
+        let source = root.join("website");
+        fs::create_dir(&source)?;
+        fs::write(source.join("index.html"), "page")?;
+        let site = Site::discover(&source)?.unwrap();
+        let (stage, next) = site.stage(".website-lighthouse-")?;
+        fs::write(next.join("report.html"), "report")?;
+        let files = git::bytes(root, &["ls-files", "--others", "--exclude-standard"])?;
+        assert_eq!(std::str::from_utf8(&files)?.trim(), "website/index.html");
+        let reports = site.reports();
+        fs::create_dir(&reports)?;
+        fs::write(reports.join("notes"), "keep")?;
+        assert!(Site::replace(&reports, stage, &next, REPORT_MARKER).is_err());
+        assert_eq!(fs::read_to_string(reports.join("notes"))?, "keep");
+        Ok(())
+    }
 
     #[test]
     fn refuses_unmanaged_output_and_restores_managed_output_after_a_failed_move() -> Result<()> {
@@ -297,7 +405,7 @@ mod tests {
         let replace = || {
             let stage = tempfile::tempdir_in(project.path())?;
             let next = stage.path().join("missing");
-            site.replace(stage, &next)
+            Site::replace(&site.output, stage, &next, MARKER)
         };
         fs::create_dir(&site.output)?;
         let file = site.output.join("index.html");

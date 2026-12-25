@@ -51,6 +51,9 @@ enum Action {
         /// Без этого параметра и настроек распространения production собирает Windows на Mac.
         #[arg(long, value_name = "DIR")]
         windows_stage: Option<PathBuf>,
+        #[arg(long, value_parser = ["mobile", "desktop", "both", "off"],
+              help = "Проверка сайта в\u{00a0}Lighthouse. По\u{00a0}умолчанию используется мобильный режим")]
+        lighthouse: Option<String>,
     },
     /// Verify an existing release using the application's pinned public key.
     Verify { directory: PathBuf },
@@ -104,11 +107,19 @@ fn run() -> Result<()> {
             Action::Build {
                 windows_stage: None,
                 from_head: false,
-            } => site.build(),
+                lighthouse,
+            } => site.build(lighthouse.as_deref().unwrap_or("mobile")),
             _ => {
                 anyhow::bail!("Сайт собирается из текущих файлов без --windows-stage и --from-head")
             }
         };
+    }
+    if let Action::Build {
+        lighthouse: Some(_),
+        ..
+    } = &args.command
+    {
+        anyhow::bail!("Параметр --lighthouse доступен только при\u{00a0}сборке сайта");
     }
     let selection = selection::Selection::for_cli(match &args.command {
         Action::Publish {
@@ -151,6 +162,7 @@ fn run() -> Result<()> {
         Action::Build {
             windows_stage,
             from_head,
+            ..
         } => transaction::build(
             &mut project,
             args.platform.is_none(),

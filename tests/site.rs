@@ -60,6 +60,7 @@ fn plans_both_site_layouts_before_loading_the_parent_application() {
             &["build", "--platform", "all"][..],
             &["build", "--windows-stage", "stage"],
             &["build", "--from-head"],
+            &["build", "--lighthouse", "unknown"],
             &["plan", "--config", "../release.toml"],
         ] {
             assert!(!cli(&dir).args(args).output().unwrap().status.success());
@@ -89,6 +90,10 @@ fn plans_astro_from_the_project_root_and_its_pages_without_running_node() -> any
         let plan: Value = serde_json::from_str(&json)?;
         assert_eq!(plan["profile"], "website");
         assert_eq!(plan["builder"], "astro");
+        assert_eq!(
+            plan["lighthouse_dir"],
+            root.join("website-lighthouse").to_str().unwrap()
+        );
         assert_eq!(plan["public_site_url"], "https://photos.example.org");
         assert_eq!(
             plan["public_site_url_source"],
@@ -101,6 +106,7 @@ fn plans_astro_from_the_project_root_and_its_pages_without_running_node() -> any
         );
     }
     assert!(!root.join("website-dist").exists());
+    assert!(!root.join("website-lighthouse").exists());
     assert!(!root.join("node_modules").exists());
     assert!(
         !cli(&pages)
@@ -149,7 +155,7 @@ fn plan_reads_only_the_site_url_and_respects_an_explicit_override() -> anyhow::R
 }
 
 #[test]
-#[ignore = "Uses real Node.js/npm with an offline local stand-in for the Astro CLI"]
+#[ignore = "Uses real Node.js/npm, Chrome and Lighthouse with a local stand-in for the Astro CLI"]
 fn builds_astro_in_isolation_and_keeps_all_generated_pages() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("Фото и видео");
@@ -185,13 +191,15 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 assert.deepEqual(process.argv.slice(2, 4), ['build', '--outDir']);
 assert.equal(process.env.RELEASES_TOKEN, undefined);
 assert.equal(process.env.OTHER_SECRET, undefined);
-for (const path of ['.env', 'ignored', 'dist', 'website-dist', 'node_modules/keep']) {
+for (const path of ['.env', 'ignored', 'dist', 'website-dist', 'website-lighthouse', 'node_modules/keep']) {
     assert(!existsSync(path), path);
 }
 const out = process.argv[4];
 mkdirSync(out + '/portfolio');
 writeFileSync(out + '/index.html', readFileSync('app/pages/index.astro'));
 writeFileSync(out + '/portfolio/index.html', process.env.PUBLIC_SITE_URL);
+writeFileSync(out + '/unused.js', 'function dormant(){return "' + 'x'.repeat(160 * 1024) + '"}');
+if (existsSync('robots.txt')) writeFileSync(out + '/robots.txt', readFileSync('robots.txt'));
 "#,
     )?;
     success(
@@ -215,7 +223,9 @@ writeFileSync(out + '/portfolio/index.html', process.env.PUBLIC_SITE_URL);
     }
     let page = root.join("app/pages/index.astro");
     fs::write(root.join(".env"), "OTHER_SECRET=private")?;
-    fs::write(&page, "Рабочая копия")?;
+    let html = r#"<!doctype html><html lang="ru"><body style="background:white">
+        <p style="color:#ddd">Рабочая копия</p><script src="/unused.js"></script></body></html>"#;
+    fs::write(&page, html)?;
     let build = || {
         cli(&root.join("app/pages"))
             .env("RELEASES_TOKEN", "private")
@@ -223,22 +233,56 @@ writeFileSync(out + '/portfolio/index.html', process.env.PUBLIC_SITE_URL);
             .output()
     };
     success(build()?);
-    assert_eq!(
-        fs::read_to_string(output.join("index.html"))?,
-        "Рабочая копия"
-    );
+    assert_eq!(fs::read_to_string(output.join("index.html"))?, html);
     assert_eq!(
         fs::read_to_string(output.join("portfolio/index.html"))?,
         "https://photos.example.org"
     );
     assert_eq!(fs::read_to_string(root.join("node_modules/keep"))?, "keep");
     assert_eq!(fs::read_to_string(root.join("dist/index.html"))?, "keep");
+    let sitemap = fs::read_to_string(output.join("sitemap.xml"))?;
+    assert!(sitemap.contains("<loc>https://photos.example.org/</loc>"));
+    assert!(sitemap.contains("<loc>https://photos.example.org/portfolio/</loc>"));
+    assert!(
+        fs::read_to_string(output.join("robots.txt"))?
+            .contains("Sitemap: https://photos.example.org/sitemap.xml")
+    );
+    let reports = root.join("website-lighthouse");
+    let results: Value = serde_json::from_slice(&fs::read(reports.join("summary.json"))?)?;
+    assert_eq!(results.as_array().unwrap().len(), 2);
+    assert_eq!(results[0]["device"], "mobile");
+    assert_eq!(results[0]["route"], "/");
+    assert_eq!(results[1]["route"], "/portfolio/");
+    assert!(reports.join("mobile/portfolio/index.html").is_file());
+    assert!(!output.join("summary.json").exists());
+    let issues = results[0]["issues"].as_array().unwrap();
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue["id"] == "unused-javascript" && issue["detail"][0] == "/unused.js"),
+        "{results}"
+    );
+    assert!(
+        issues.iter().any(|issue| issue["id"] == "color-contrast"),
+        "{results}"
+    );
+    assert!(
+        issues.iter().any(|issue| issue["id"] == "document-title"),
+        "{results}"
+    );
+
+    fs::write(&page, "Новая версия")?;
+    fs::write(
+        root.join("robots.txt"),
+        "<!doctype html><html>Ошибка</html>",
+    )?;
+    let failed = build()?;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("robots.txt"));
+    assert_eq!(fs::read_to_string(output.join("index.html"))?, html);
     fs::remove_file(page)?;
     assert!(!build()?.status.success());
-    assert_eq!(
-        fs::read_to_string(output.join("index.html"))?,
-        "Рабочая копия"
-    );
+    assert_eq!(fs::read_to_string(output.join("index.html"))?, html);
     Ok(())
 }
 
@@ -293,6 +337,8 @@ fn builds_optimized_site_from_working_files_and_preserves_previous_build_on_erro
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&built.stderr).contains("CHROME_PATH"));
+    assert!(String::from_utf8_lossy(&built.stderr).contains("Lighthouse"));
+    assert!(!root.join("website-lighthouse").exists());
     success(built);
     let html = fs::read_to_string(out.join("index.html")).unwrap();
     assert!(html.contains("<style>") && !html.contains("stylesheet"));
@@ -340,7 +386,13 @@ fn builds_optimized_site_from_working_files_and_preserves_previous_build_on_erro
     assert_eq!(fs::read_to_string(out.join("index.html")).unwrap(), html);
 
     fs::write(dir.join("index.html"), "<h1>Обновлено</h1>").unwrap();
-    success(cli(&dir).arg("build").output().unwrap());
+    success(
+        cli(&dir)
+            .args(["build", "--lighthouse", "off"])
+            .output()
+            .unwrap(),
+    );
+    assert!(!root.join("website-lighthouse").exists());
     assert!(
         fs::read_to_string(out.join("index.html"))
             .unwrap()
@@ -377,7 +429,12 @@ fn measures_each_image_in_its_layout_without_running_page_scripts() {
       <img src="photo.png" alt="" sizes="41vw" data-sizes="42vw">
       <script>document.querySelector('.thumb').style.width = '500px'</script>"#;
     fs::write(dir.join("index.html"), html).unwrap();
-    success(cli(&dir).arg("build").output().unwrap());
+    success(
+        cli(&dir)
+            .args(["build", "--lighthouse", "off"])
+            .output()
+            .unwrap(),
+    );
     let result = fs::read_to_string(tmp.path().join("website-dist/index.html")).unwrap();
     assert!(result.contains(r#"<source type="image/avif" sizes="(max-width: 613px) 75vw, 25vw""#));
     assert!(result.contains(r#"sizes="clamp(120px, 20vw, 250px)""#));

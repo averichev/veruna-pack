@@ -1,16 +1,6 @@
 import { existsSync, readdirSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
-
-function chromePath() {
-  if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
-  const apps = ['/Applications', join(homedir(), 'Applications')];
-  const dirs = (process.env.PATH || '').split(delimiter).filter(Boolean);
-  return [
-    ...apps.flatMap(dir => ['Google Chrome', 'Chromium'].map(app => join(dir, app + '.app/Contents/MacOS', app))),
-    ...dirs.flatMap(dir => ['google-chrome', 'chromium', 'chromium-browser'].map(bin => join(dir, bin))),
-  ].find(existsSync);
-}
+import { join } from 'node:path';
+import { chromePath } from './chrome.mjs';
 
 // Prefer a short CSS length that covers each sample, with at most 1% (or
 // one pixel) of headroom. Fall back to a new media range at a layout change.
