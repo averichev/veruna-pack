@@ -1,5 +1,8 @@
+mod public_url;
+
 use crate::{git, node, process};
 use anyhow::{Context, Result, ensure};
+use public_url::PublicUrl;
 use std::{
     fs,
     io::Write,
@@ -18,6 +21,7 @@ pub struct Site {
     source: PathBuf,
     output: PathBuf,
     builder: Builder,
+    public_url: Option<PublicUrl>,
 }
 
 impl Site {
@@ -59,6 +63,7 @@ impl Site {
                     source: dir.to_owned(),
                     output: parent.join("website-dist"),
                     builder,
+                    public_url: PublicUrl::resolve(dir, std::env::var("PUBLIC_SITE_URL").ok())?,
                 }));
             }
             if dir.join(".git").exists() {
@@ -81,6 +86,8 @@ impl Site {
                     "builder": builder.to_ascii_lowercase(),
                     "source_dir": self.source,
                     "output_dir": self.output,
+                    "public_site_url": self.public_url.as_ref().map(|url| &url.value),
+                    "public_site_url_source": self.public_url.as_ref().map(|url| url.source),
                 }))?
             );
         } else {
@@ -89,6 +96,9 @@ impl Site {
                 self.source.display(),
                 self.output.display()
             );
+            if let Some(url) = &self.public_url {
+                println!("PUBLIC_SITE_URL={} ({})", url.value, url.source);
+            }
         }
         Ok(())
     }
@@ -191,8 +201,12 @@ impl Site {
         let next = stage.path().join("next");
         fs::create_dir(&next)?;
         let mut build = node.isolated("node", cwd)?;
-        if let Some(url) = std::env::var_os("PUBLIC_SITE_URL") {
-            build.env("PUBLIC_SITE_URL", url);
+        if let Some(url) = &self.public_url {
+            eprintln!(
+                "veruna-pack: PUBLIC_SITE_URL={} ({})",
+                url.value, url.source
+            );
+            build.env("PUBLIC_SITE_URL", &url.value);
         }
         match self.builder {
             Builder::Html => {

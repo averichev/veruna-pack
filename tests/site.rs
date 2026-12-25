@@ -79,13 +79,21 @@ fn plans_astro_from_the_project_root_and_its_pages_without_running_node() -> any
     fs::write(root.join("astro.config.ts"), "export default {}")?;
     fs::write(
         root.join("package.json"),
-        r#"{"devDependencies":{"astro":"7.5.3"}}"#,
+        r#"{
+          "devDependencies": {"astro":"7.5.3"},
+          "scripts": {"release": "npm run check && PUBLIC_SITE_URL=${PUBLIC_SITE_URL:-https://photos.example.org} npm test"}
+        }"#,
     )?;
     for dir in [&root, &pages] {
         let json = success(cli(dir).env("PATH", "").args(["plan", "--json"]).output()?);
         let plan: Value = serde_json::from_str(&json)?;
         assert_eq!(plan["profile"], "website");
         assert_eq!(plan["builder"], "astro");
+        assert_eq!(plan["public_site_url"], "https://photos.example.org");
+        assert_eq!(
+            plan["public_site_url_source"],
+            "package.json#scripts.release"
+        );
         assert_eq!(plan["source_dir"], root.to_str().unwrap());
         assert_eq!(
             plan["output_dir"],
@@ -101,6 +109,42 @@ fn plans_astro_from_the_project_root_and_its_pages_without_running_node() -> any
             .status
             .success()
     );
+    Ok(())
+}
+
+#[test]
+fn plan_reads_only_the_site_url_and_respects_an_explicit_override() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("site");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("index.html"), "<h1>Сайт</h1>")?;
+    fs::write(
+        dir.join(".env"),
+        "PUBLIC_SITE_URL=https://default.example.org",
+    )?;
+    fs::write(
+        dir.join(".env.production"),
+        "TOKEN=secret-sentinel\nexport PUBLIC_SITE_URL = 'https://photos.example.org/' # production\n",
+    )?;
+    let plan = success(cli(&dir).arg("plan").output()?);
+    assert!(plan.contains("PUBLIC_SITE_URL=https://photos.example.org (.env.production)"));
+    assert!(!plan.contains("secret-sentinel"));
+    fs::write(
+        dir.join(".env.production.local"),
+        "PUBLIC_SITE_URL=https://user:secret-sentinel@example.org",
+    )?;
+    let rejected = cli(&dir).arg("build").output()?;
+    assert!(!rejected.status.success());
+    let error = String::from_utf8(rejected.stderr)?;
+    assert!(error.contains(".env.production.local") && error.contains("PUBLIC_SITE_URL"));
+    assert!(!error.contains("secret-sentinel"));
+    let plan = success(
+        cli(&dir)
+            .env("PUBLIC_SITE_URL", "https://override.example.org")
+            .arg("plan")
+            .output()?,
+    );
+    assert!(plan.contains("PUBLIC_SITE_URL=https://override.example.org"));
     Ok(())
 }
 
@@ -122,7 +166,10 @@ fn builds_astro_in_isolation_and_keeps_all_generated_pages() -> anyhow::Result<(
         root.join("package.json"),
         r#"{
         "devDependencies": {"astro": "file:fixture"},
-        "scripts": {"postinstall": "exit 1", "build": "exit 1", "release": "exit 1"}
+        "scripts": {
+            "postinstall": "exit 1", "build": "exit 1",
+            "release": "exit 1 && PUBLIC_SITE_URL=${PUBLIC_SITE_URL:-https://photos.example.org} npm test"
+        }
     }"#,
     )?;
     fs::create_dir(root.join("fixture"))?;
@@ -137,6 +184,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 assert.deepEqual(process.argv.slice(2, 4), ['build', '--outDir']);
 assert.equal(process.env.RELEASES_TOKEN, undefined);
+assert.equal(process.env.OTHER_SECRET, undefined);
 for (const path of ['.env', 'ignored', 'dist', 'website-dist', 'node_modules/keep']) {
     assert(!existsSync(path), path);
 }
@@ -160,17 +208,17 @@ writeFileSync(out + '/portfolio/index.html', process.env.PUBLIC_SITE_URL);
             .output()?,
     );
     fs::write(root.join(".gitignore"), "ignored\n")?;
-    for file in ["ignored", ".env", "node_modules/keep", "dist/index.html"] {
+    for file in ["ignored", "node_modules/keep", "dist/index.html"] {
         let path = root.join(file);
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, "keep")?;
     }
     let page = root.join("app/pages/index.astro");
+    fs::write(root.join(".env"), "OTHER_SECRET=private")?;
     fs::write(&page, "Рабочая копия")?;
     let build = || {
         cli(&root.join("app/pages"))
             .env("RELEASES_TOKEN", "private")
-            .env("PUBLIC_SITE_URL", "https://example.org")
             .arg("build")
             .output()
     };
@@ -181,7 +229,7 @@ writeFileSync(out + '/portfolio/index.html', process.env.PUBLIC_SITE_URL);
     );
     assert_eq!(
         fs::read_to_string(output.join("portfolio/index.html"))?,
-        "https://example.org"
+        "https://photos.example.org"
     );
     assert_eq!(fs::read_to_string(root.join("node_modules/keep"))?, "keep");
     assert_eq!(fs::read_to_string(root.join("dist/index.html"))?, "keep");
@@ -237,8 +285,9 @@ fn builds_optimized_site_from_working_files_and_preserves_previous_build_on_erro
         &format!("<p>{}</p></body>", "Текст. ".repeat(100)),
     );
     fs::write(dir.join("index.html"), &source).unwrap();
+    let production = dir.join(".env.production");
+    fs::write(&production, "PUBLIC_SITE_URL=https://example.org").unwrap();
     let built = cli(&dir)
-        .env("PUBLIC_SITE_URL", "https://example.org")
         .env("CHROME_PATH", root.join("missing-chrome"))
         .arg("build")
         .output()
@@ -253,7 +302,12 @@ fn builds_optimized_site_from_working_files_and_preserves_previous_build_on_erro
     assert!(html.contains(r#"sizes="50vw""#) && !html.contains("data-sizes"));
     assert!(html.contains(r#"sizes="min(100vw, 640px)""#));
     assert!(html.contains(" 2x") && !html.contains("./assets/photo.png"));
-    assert!(html.contains("canonical") && out.join("sitemap.xml").is_file());
+    assert!(html.contains(r#"rel="canonical" href="https://example.org/""#));
+    assert!(
+        fs::read_to_string(out.join("sitemap.xml"))
+            .unwrap()
+            .contains("<loc>https://example.org/</loc>")
+    );
     assert!(
         fs::read_to_string(out.join("robots.txt"))
             .unwrap()
@@ -273,9 +327,11 @@ fn builds_optimized_site_from_working_files_and_preserves_previous_build_on_erro
         .read_to_string(&mut unzipped)
         .unwrap();
     assert_eq!(unzipped, html);
-    assert!(!out.join(".env").exists() && !dir.join("node_modules").exists());
+    assert!(!out.join(".env").exists() && !out.join(".env.production").exists());
+    assert!(!dir.join("node_modules").exists());
     assert_eq!(fs::read_to_string(dir.join("index.html")).unwrap(), source);
 
+    fs::remove_file(production).unwrap();
     fs::write(root.join("outside.css"), "body{}").unwrap();
     fs::write(assets.join("style.css"), "@import '../../outside.css';").unwrap();
     let failed = cli(&dir).arg("build").output().unwrap();
