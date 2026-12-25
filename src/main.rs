@@ -11,6 +11,7 @@ mod process;
 mod publish;
 mod selection;
 mod signing;
+mod site;
 mod staging;
 #[cfg(test)]
 mod test_support;
@@ -35,12 +36,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Read Git and project files, without building, writing files or opening keys.
+    /// Показать план сборки приложения или сайта без записи файлов.
     Plan {
         #[arg(long)]
         json: bool,
     },
-    /// Собрать и проверить выпуск. Локальные сборки macOS и Windows используют последний коммит без незакоммиченных изменений.
+    /// Собрать сайт из site/ или website/ либо выпуск приложения.
+    /// Локальные сборки macOS и Windows используют последний коммит без незакоммиченных изменений.
     Build {
         // Keep 0.8.1 and 0.8.2 scripts working. Local builds now always use HEAD.
         #[arg(long, hide = true)]
@@ -92,6 +94,22 @@ enum Action {
 
 fn run() -> Result<()> {
     let args = Cli::parse();
+    if args.config.is_none()
+        && matches!(args.command, Action::Plan { .. } | Action::Build { .. })
+        && let Some(site) = site::Site::discover(&std::env::current_dir()?)?
+    {
+        anyhow::ensure!(args.platform.is_none(), "Сайт собирается без --platform");
+        return match args.command {
+            Action::Plan { json } => site.plan(json),
+            Action::Build {
+                windows_stage: None,
+                from_head: false,
+            } => site.build(),
+            _ => {
+                anyhow::bail!("Сайт собирается из текущих файлов без --windows-stage и --from-head")
+            }
+        };
+    }
     let selection = selection::Selection::for_cli(match &args.command {
         Action::Publish {
             wizard,

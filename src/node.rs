@@ -1,5 +1,5 @@
 use crate::{
-    config::{Profile, Project},
+    config::{Profile, Project, Target},
     process,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -10,7 +10,7 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 struct Requirement {
@@ -74,10 +74,9 @@ impl Requirements {
         Ok(())
     }
 
-    fn read(project: &Project) -> Result<Self> {
-        let root = project.root.canonicalize()?;
-        let frontend = project.config.frontend.as_ref().unwrap();
-        let directory = root.join(&frontend.path).canonicalize()?;
+    fn read(root: &Path, directory: &Path, tauri_targets: &[Target]) -> Result<Self> {
+        let root = root.canonicalize()?;
+        let directory = root.join(directory).canonicalize()?;
         let arch = match std::env::consts::ARCH {
             "aarch64" => "arm64",
             "x86_64" => "x64",
@@ -89,13 +88,11 @@ impl Requirements {
             os => os,
         };
         let mut platforms = vec![(os, arch)];
-        if project.config.profile == Profile::Tauri {
-            for target in project.targets() {
-                match target.os.as_str() {
-                    "linux" => platforms.push(("linux", "x64")),
-                    "windows" => platforms.push(("linux", arch)),
-                    _ => {}
-                }
+        for target in tauri_targets {
+            match target.os.as_str() {
+                "linux" => platforms.push(("linux", "x64")),
+                "windows" => platforms.push(("linux", arch)),
+                _ => {}
             }
         }
         let mut requirements = Self::default();
@@ -163,13 +160,37 @@ pub struct Runtime {
     bin: PathBuf,
 }
 
+// Version probes and the built-in site compiler do not load an application's
+// signing configuration. Give them only the environment needed to run Node.
+fn isolated(bin: &Path, tool: &str, cwd: &Path) -> Result<Command> {
+    let mut command = Command::new(bin.join(tool));
+    command.current_dir(cwd).stdin(Stdio::null()).env_clear();
+    for key in [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY",
+        "NODE_EXTRA_CA_CERTS",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    process::prepend_path(&mut command, bin)?;
+    Ok(command)
+}
+
 impl Runtime {
-    fn probe(project: &Project, bin: PathBuf) -> Option<Self> {
+    fn probe(root: &Path, bin: PathBuf) -> Option<Self> {
         if !bin.join("npm").is_file() || !bin.join("node").is_file() {
             return None;
         }
         let output = process::capture(
-            process::command(project, bin.join("node"), &project.root).arg("--version"),
+            isolated(&bin, "node", root).ok()?.arg("--version"),
             "Node.js",
         )
         .ok()?;
@@ -182,6 +203,10 @@ impl Runtime {
 
     pub fn apply(&self, command: &mut Command) -> Result<()> {
         process::prepend_path(command, &self.bin)
+    }
+
+    pub fn isolated(&self, tool: &str, cwd: &Path) -> Result<Command> {
+        isolated(&self.bin, tool, cwd)
     }
 
     pub fn npm(&self, project: &Project, directory: &Path) -> Result<Command> {
@@ -297,17 +322,27 @@ pub fn resolve(project: &Project) -> Result<Option<Runtime>> {
     {
         return Ok(None);
     }
-    let requirements = Requirements::read(project)?;
+    let frontend = project.config.frontend.as_ref().unwrap();
+    let tauri_targets = if project.config.profile == Profile::Tauri {
+        project.targets()
+    } else {
+        &[]
+    };
+    resolve_for(&project.root, &frontend.path, tauri_targets).map(Some)
+}
+
+pub fn resolve_for(root: &Path, directory: &Path, tauri_targets: &[Target]) -> Result<Runtime> {
+    let requirements = Requirements::read(root, directory, tauri_targets)?;
     let candidates: Vec<_> = installed_directories()
         .into_iter()
-        .filter_map(|bin| Runtime::probe(project, bin))
+        .filter_map(|bin| Runtime::probe(root, bin))
         .collect();
     let current_bin = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .find(|bin| bin.join("node").is_file())
         .and_then(|bin| bin.canonicalize().ok());
     let runtime = select(&requirements, &candidates, current_bin.as_deref())?;
     let npm = process::capture(
-        runtime.npm(project, &project.root)?.arg("--version"),
+        runtime.isolated("npm", root)?.arg("--version"),
         "npm выбранного Node.js",
     )?;
     ensure!(!npm.is_empty(), "npm выбранного Node.js не сообщил версию");
@@ -317,7 +352,7 @@ pub fn resolve(project: &Project) -> Result<Option<Runtime>> {
         npm,
         runtime.bin.display()
     );
-    Ok(Some(runtime))
+    Ok(runtime)
 }
 
 #[cfg(test)]
@@ -403,7 +438,6 @@ mod tests {
     #[test]
     fn requirements_come_from_snapshot_manifests_and_nearest_lock_only() {
         let fixture = Fixture::new("0.1.0", false);
-        let mut project = fixture.project();
         let directory = fixture.root.join("frontend");
         fs::create_dir(&directory).unwrap();
         fs::write(
@@ -431,20 +465,13 @@ mod tests {
             r#"{"packages":{"node_modules/vite":{"engines":{"node":"^20.19.0 || >=22.12.0"}}}}"#,
         )
         .unwrap();
-        project.config.frontend = Some(Frontend {
-            path: "frontend".into(),
-            enabled: true,
-            version_env: "VITE_APP_VERSION".into(),
-        });
-        let requirements = Requirements::read(&project).unwrap();
+        let read = || Requirements::read(&fixture.root, Path::new("frontend"), &[]);
+        let requirements = read().unwrap();
         assert!(requirements.matches(&runtime("20.20.2").version));
         assert!(!requirements.matches(&runtime("20.18.0").version));
         assert!(!requirements.matches(&runtime("22.22.0").version));
         fs::write(directory.join("package-lock.json"), "broken json").unwrap();
-        assert!(
-            format!("{:#}", Requirements::read(&project).err().unwrap())
-                .contains("package-lock.json")
-        );
+        assert!(format!("{:#}", read().err().unwrap()).contains("package-lock.json"));
     }
 
     #[test]
@@ -551,7 +578,7 @@ mod tests {
         assert_eq!(bins.len(), 4);
         let candidates: Vec<_> = bins
             .into_iter()
-            .filter_map(|bin| Runtime::probe(&project, bin))
+            .filter_map(|bin| Runtime::probe(&project.root, bin))
             .collect();
         assert_eq!(candidates.len(), 3);
         let selected = select(&locked_requirements(), &candidates, Some(&active)).unwrap();
