@@ -1,16 +1,23 @@
-use crate::{node, process};
+use crate::{git, node, process};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
 // The marker also keeps the generated folder out of Git without editing a project.
 const MARKER: &str = "# veruna-pack website-dist\n*\n";
 
+enum Builder {
+    Html,
+    Astro,
+}
+
 pub struct Site {
     source: PathBuf,
     output: PathBuf,
+    builder: Builder,
 }
 
 impl Site {
@@ -22,13 +29,28 @@ impl Site {
             {
                 break;
             }
-            if matches!(
+            let named_site = matches!(
                 dir.file_name().and_then(|s| s.to_str()),
                 Some("site" | "website")
-            ) {
-                let index = dir.join("index.html");
-                ensure!(index.is_file(), "Нет главной страницы {}", index.display());
-                let parent = if dir.join(".git").exists() {
+            );
+            let builder = if named_site && dir.join("index.html").is_file() {
+                Some(Builder::Html)
+            } else if dir.join("package.json").is_file()
+                && ["mjs", "js", "ts", "mts"]
+                    .iter()
+                    .any(|ext| dir.join(format!("astro.config.{ext}")).is_file())
+            {
+                Some(Builder::Astro)
+            } else {
+                ensure!(
+                    !named_site,
+                    "Нет главной страницы {}",
+                    dir.join("index.html").display()
+                );
+                None
+            };
+            if let Some(builder) = builder {
+                let parent = if !named_site || dir.join(".git").exists() {
                     dir
                 } else {
                     dir.parent().context("Нет родительского каталога сайта")?
@@ -36,6 +58,7 @@ impl Site {
                 return Ok(Some(Self {
                     source: dir.to_owned(),
                     output: parent.join("website-dist"),
+                    builder,
                 }));
             }
             if dir.join(".git").exists() {
@@ -46,18 +69,23 @@ impl Site {
     }
 
     pub fn plan(&self, json: bool) -> Result<()> {
+        let builder = match self.builder {
+            Builder::Html => "HTML",
+            Builder::Astro => "Astro",
+        };
         if json {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "profile": "website",
+                    "builder": builder.to_ascii_lowercase(),
                     "source_dir": self.source,
                     "output_dir": self.output,
                 }))?
             );
         } else {
             println!(
-                "Статический сайт: {}\nРезультат: {}",
+                "Статический сайт ({builder}): {}\nРезультат: {}",
                 self.source.display(),
                 self.output.display()
             );
@@ -65,9 +93,7 @@ impl Site {
         Ok(())
     }
 
-    pub fn build(&self) -> Result<()> {
-        let tools = tempfile::tempdir()?;
-        let cwd = tools.path();
+    fn prepare_html(cwd: &Path) -> Result<()> {
         for (name, bytes) in [
             (
                 "package.json",
@@ -88,6 +114,63 @@ impl Site {
         ] {
             fs::write(cwd.join(name), bytes)?;
         }
+        Ok(())
+    }
+
+    fn prepare_astro(&self, cwd: &Path) -> Result<()> {
+        // Read the working files, including untracked pages, without copying local
+        // caches or running npm ci in the user's checkout.
+        let files = git::bytes(
+            &self.source,
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                ".",
+            ],
+        )
+        .context("Для сборки Astro откройте каталог сайта в Git-репозитории")?;
+        for name in std::str::from_utf8(&files)?.split_terminator('\0') {
+            let path = Path::new(name);
+            if ["node_modules", ".astro", "dist", "website-dist"]
+                .iter()
+                .any(|dir| path.starts_with(dir))
+                || name.starts_with(".env")
+            {
+                continue;
+            }
+            let file = self.source.join(path);
+            if !file.try_exists()? {
+                continue; // Tracked but deleted locally.
+            }
+            ensure!(
+                file.symlink_metadata()?.is_file()
+                    && file.canonicalize()?.starts_with(&self.source),
+                "Ожидается обычный файл внутри сайта: {}",
+                file.display()
+            );
+            let target = cwd.join(path);
+            fs::create_dir_all(target.parent().unwrap())?;
+            fs::copy(&file, target)
+                .with_context(|| format!("Не удалось скопировать {}", file.display()))?;
+        }
+        ensure!(
+            cwd.join("package-lock.json").is_file() || cwd.join("npm-shrinkwrap.json").is_file(),
+            "Для сборки Astro нужен package-lock.json или npm-shrinkwrap.json в каталоге сайта"
+        );
+        Ok(())
+    }
+
+    pub fn build(&self) -> Result<()> {
+        let tools = tempfile::tempdir()?;
+        let cwd = tools.path();
+        match self.builder {
+            Builder::Html => Self::prepare_html(cwd)?,
+            Builder::Astro => self.prepare_astro(cwd)?,
+        }
         let node = node::resolve_for(cwd, Path::new("."), &[])?;
         process::run(
             node.isolated("npm", cwd)?.args([
@@ -96,6 +179,7 @@ impl Site {
                 "--no-audit",
                 "--no-fund",
                 "--ignore-scripts",
+                "--include=dev",
                 "--include=optional",
             ]),
             "подготовка инструментов сборки сайта",
@@ -107,20 +191,46 @@ impl Site {
         let next = stage.path().join("next");
         fs::create_dir(&next)?;
         let mut build = node.isolated("node", cwd)?;
-        for key in ["PUBLIC_SITE_URL", "CHROME_PATH"] {
-            if let Some(value) = std::env::var_os(key) {
-                build.env(key, value);
+        if let Some(url) = std::env::var_os("PUBLIC_SITE_URL") {
+            build.env("PUBLIC_SITE_URL", url);
+        }
+        match self.builder {
+            Builder::Html => {
+                if let Some(path) = std::env::var_os("CHROME_PATH") {
+                    build.env("CHROME_PATH", path);
+                }
+                process::run(
+                    build.arg("build.mjs").arg(&self.source).arg(&next),
+                    "оптимизация сайта",
+                )?;
+            }
+            Builder::Astro => {
+                let astro = cwd.join("node_modules/.bin/astro");
+                ensure!(
+                    astro.is_file(),
+                    "npm ci не установил команду astro. Проверьте зависимости сайта в package.json"
+                );
+                process::run(
+                    build
+                        .env("ASTRO_TELEMETRY_DISABLED", "1")
+                        .arg(astro)
+                        .args(["build", "--outDir"])
+                        .arg(&next),
+                    "сборка статического сайта на Astro",
+                )?;
             }
         }
-        process::run(
-            build.arg("build.mjs").arg(&self.source).arg(&next),
-            "оптимизация сайта",
-        )?;
         ensure!(
-            next.join("index.html").is_file(),
-            "Сборка не создала index.html"
+            next.symlink_metadata()?.is_dir()
+                && next
+                    .join("index.html")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file()),
+            "Сборка не создала index.html в корне сайта. Проверьте, что сайт статический"
         );
-        fs::write(next.join(".gitignore"), MARKER)?;
+        fs::File::create_new(next.join(".gitignore"))
+            .context("Не удалось создать служебный .gitignore в корне готового сайта")?
+            .write_all(MARKER.as_bytes())?;
         self.replace(stage, &next)?;
         println!("Сайт собран: {}", self.output.display());
         Ok(())
@@ -190,6 +300,28 @@ mod tests {
             assert!(replace().unwrap_err().to_string().contains("посторонние"));
             assert_eq!(fs::read_to_string(file)?, "old");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_frontend_with_dist_is_not_enough_to_select_astro() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::create_dir(root.join("dist"))?;
+        fs::write(root.join("dist/index.html"), "previous build")?;
+        fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"build":"vite build"}}"#,
+        )?;
+        assert!(Site::discover(root)?.is_none());
+        fs::write(root.join("astro.config.ts"), "")?;
+        assert!(matches!(
+            Site::discover(root)?.unwrap().builder,
+            Builder::Astro
+        ));
+        fs::write(root.join("release.toml"), "")?;
+        assert!(Site::discover(root)?.is_none());
         Ok(())
     }
 

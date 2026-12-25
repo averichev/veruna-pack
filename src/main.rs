@@ -41,7 +41,7 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Собрать сайт из site/ или website/ либо выпуск приложения.
+    /// Собрать сайт на Astro, HTML-сайт из site/ или website/ либо выпуск приложения.
     /// Локальные сборки macOS и Windows используют последний коммит без незакоммиченных изменений.
     Build {
         // Keep 0.8.1 and 0.8.2 scripts working. Local builds now always use HEAD.

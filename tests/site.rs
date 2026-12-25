@@ -70,6 +70,131 @@ fn plans_both_site_layouts_before_loading_the_parent_application() {
 }
 
 #[test]
+fn plans_astro_from_the_project_root_and_its_pages_without_running_node() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?.join("Фотограф на Astro");
+    let pages = root.join("app/pages");
+    fs::create_dir_all(&pages)?;
+    fs::create_dir(root.join(".git"))?;
+    fs::write(root.join("astro.config.ts"), "export default {}")?;
+    fs::write(
+        root.join("package.json"),
+        r#"{"devDependencies":{"astro":"7.5.3"}}"#,
+    )?;
+    for dir in [&root, &pages] {
+        let json = success(cli(dir).env("PATH", "").args(["plan", "--json"]).output()?);
+        let plan: Value = serde_json::from_str(&json)?;
+        assert_eq!(plan["profile"], "website");
+        assert_eq!(plan["builder"], "astro");
+        assert_eq!(plan["source_dir"], root.to_str().unwrap());
+        assert_eq!(
+            plan["output_dir"],
+            root.join("website-dist").to_str().unwrap()
+        );
+    }
+    assert!(!root.join("website-dist").exists());
+    assert!(!root.join("node_modules").exists());
+    assert!(
+        !cli(&pages)
+            .args(["build", "--platform", "all"])
+            .output()?
+            .status
+            .success()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "Uses real Node.js/npm with an offline local stand-in for the Astro CLI"]
+fn builds_astro_in_isolation_and_keeps_all_generated_pages() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("Фото и видео");
+    let output = root.join("website-dist");
+    fs::create_dir_all(root.join("app/pages"))?;
+    success(
+        Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-b", "main"])
+            .output()?,
+    );
+    fs::write(root.join("astro.config.mjs"), "export default {}")?;
+    fs::write(
+        root.join("package.json"),
+        r#"{
+        "devDependencies": {"astro": "file:fixture"},
+        "scripts": {"postinstall": "exit 1", "build": "exit 1", "release": "exit 1"}
+    }"#,
+    )?;
+    fs::create_dir(root.join("fixture"))?;
+    fs::write(
+        root.join("fixture/package.json"),
+        r#"{"name":"astro","version":"1.0.0","bin":{"astro":"cli.mjs"}}"#,
+    )?;
+    fs::write(
+        root.join("fixture/cli.mjs"),
+        r#"#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+assert.deepEqual(process.argv.slice(2, 4), ['build', '--outDir']);
+assert.equal(process.env.RELEASES_TOKEN, undefined);
+for (const path of ['.env', 'ignored', 'dist', 'website-dist', 'node_modules/keep']) {
+    assert(!existsSync(path), path);
+}
+const out = process.argv[4];
+mkdirSync(out + '/portfolio');
+writeFileSync(out + '/index.html', readFileSync('app/pages/index.astro'));
+writeFileSync(out + '/portfolio/index.html', process.env.PUBLIC_SITE_URL);
+"#,
+    )?;
+    success(
+        Command::new("npm")
+            .current_dir(&root)
+            .args([
+                "install",
+                "--offline",
+                "--package-lock-only",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            ])
+            .output()?,
+    );
+    fs::write(root.join(".gitignore"), "ignored\n")?;
+    for file in ["ignored", ".env", "node_modules/keep", "dist/index.html"] {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, "keep")?;
+    }
+    let page = root.join("app/pages/index.astro");
+    fs::write(&page, "Рабочая копия")?;
+    let build = || {
+        cli(&root.join("app/pages"))
+            .env("RELEASES_TOKEN", "private")
+            .env("PUBLIC_SITE_URL", "https://example.org")
+            .arg("build")
+            .output()
+    };
+    success(build()?);
+    assert_eq!(
+        fs::read_to_string(output.join("index.html"))?,
+        "Рабочая копия"
+    );
+    assert_eq!(
+        fs::read_to_string(output.join("portfolio/index.html"))?,
+        "https://example.org"
+    );
+    assert_eq!(fs::read_to_string(root.join("node_modules/keep"))?, "keep");
+    assert_eq!(fs::read_to_string(root.join("dist/index.html"))?, "keep");
+    fs::remove_file(page)?;
+    assert!(!build()?.status.success());
+    assert_eq!(
+        fs::read_to_string(output.join("index.html"))?,
+        "Рабочая копия"
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "Uses real Node.js/npm and the locked web compiler dependencies"]
 fn builds_optimized_site_from_working_files_and_preserves_previous_build_on_error() {
     let tmp = tempfile::tempdir().unwrap();
